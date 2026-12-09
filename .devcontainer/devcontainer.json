@@ -2,7 +2,7 @@
   "name": "CPN Field Guide staging",
   "image": "mcr.microsoft.com/devcontainers/python:1-3.12-bookworm",
   "postCreateCommand": "python -m pip install -r requirements.txt && python build.py",
-  "postStartCommand": "nohup python -m uvicorn app:app --host 0.0.0.0 --port 8000 >/tmp/cpn-field-guide.log 2>&1 </dev/null &",
+  "postStartCommand": "bash .devcontainer/start.sh",
   "forwardPorts": [8000],
   "portsAttributes": {
     "8000": { "label": "CPN Field Guide", "onAutoForward": "notify" }
