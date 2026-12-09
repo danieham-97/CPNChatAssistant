@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,7 @@ from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from functools import lru_cache
 from math import log
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request as URLRequest
 from urllib.request import urlopen
@@ -40,6 +42,11 @@ LIMIT = int(os.getenv("REQUESTS_PER_HOUR", "30"))
 CAPACITY = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT_CHATS", "4")))
 hits = defaultdict(deque)
 app = FastAPI(title="CPN Field Guide", docs_url=None, redoc_url=None, openapi_url=None)
+rejected_key_digest = None
+LIVE_AUTH_MESSAGE = (
+    "OpenAI could not authenticate this site's API key. "
+    "Reload the page to search the CPN field guide and compare reference photos."
+)
 
 
 class Turn(BaseModel):
@@ -112,8 +119,14 @@ Do not identify people. Treat photo matches as hypotheses. Distinguish observati
 Do not send names, exact addresses, GPS coordinates, farm identifiers or photo metadata in search queries; use coarse regions. Respond in the grower's language when possible."""
 
 
+def live_available():
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    return bool(key and hashlib.sha256(key.encode()).digest() != rejected_key_digest)
+
+
 def provider(payload):
-    key = os.environ.get("OPENAI_API_KEY")
+    global rejected_key_digest
+    key = os.getenv("OPENAI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Live service is not configured.")
     req = URLRequest(
@@ -122,8 +135,15 @@ def provider(payload):
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
         method="POST",
     )
-    with urlopen(req, timeout=70) as response:
-        data = json.load(response)
+    try:
+        with urlopen(req, timeout=70) as response:
+            data = json.load(response)
+    except HTTPError as error:
+        if error.code != 401:
+            raise
+        error.close()
+        rejected_key_digest = hashlib.sha256(key.encode()).digest()
+        raise HTTPException(503, LIVE_AUTH_MESSAGE) from None
     if data.get("status") not in ("completed", None) or data.get("error"):
         raise RuntimeError("Incomplete model response")
     return data
@@ -508,7 +528,7 @@ async def widget():
 @app.get("/api/status")
 async def status():
     return dict(
-        live=bool(os.getenv("OPENAI_API_KEY")),
+        live=live_available(),
         staging=bool(
             os.getenv("STAGING_PASSWORD") or os.getenv("CODESPACES") == "true"
         ),
@@ -521,6 +541,8 @@ async def chat(request: Request):
         raise HTTPException(
             503, "Live research and photo analysis require a configured server."
         )
+    if not live_available():
+        raise HTTPException(503, LIVE_AUTH_MESSAGE)
     if request.headers.get("content-type", "").split(";")[0] != "application/json":
         raise HTTPException(415, "Use a JSON request.")
     take_turn(request.client.host if request.client else "unknown")

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import app as service
 import index_cpn as idx
@@ -204,6 +205,27 @@ class FieldGuideTests(unittest.TestCase):
                 ).status_code,
                 200,
             )
+
+    def test_rejected_key_keeps_field_guide_available_until_key_changes(self):
+        client = TestClient(service.app)
+        question = {"message": "How can I recognize gray leaf spot in corn?"}
+        with (
+            patch.dict(service.os.environ, {"OPENAI_API_KEY": "first-test-value"}),
+            patch.object(service, "rejected_key_digest", None),
+            patch.object(service, "urlopen", side_effect=HTTPError(
+                "https://api.openai.com/v1/responses", 401, "Unauthorized", {}, None
+            )) as upstream,
+        ):
+            self.assertTrue(client.get("/api/status").json()["live"])
+            first = client.post("/api/chat", json=question)
+            self.assertEqual(first.status_code, 503)
+            self.assertEqual(first.json()["detail"], service.LIVE_AUTH_MESSAGE)
+            self.assertFalse(client.get("/api/status").json()["live"])
+            self.assertEqual(client.post("/api/chat", json=question).status_code, 503)
+            upstream.assert_called_once()
+            self.assertEqual(client.get("/").status_code, 200)
+            service.os.environ["OPENAI_API_KEY"] = "replacement-test-value"
+            self.assertTrue(client.get("/api/status").json()["live"])
 
     def test_no_key_and_invalid_images(self):
         client = TestClient(service.app)
