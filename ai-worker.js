@@ -1,4 +1,4 @@
-// Questions and photos are processed in this worker. Only model files leave the site origin.
+// Questions and photos are processed in this worker. Model files are downloaded separately.
 const visionModel = "HuggingFaceTB/SmolVLM-256M-Instruct";
 const visionRevision = "d039ab0d4b9311b617e8ffec1d06c8464364aeb3";
 let lib, reader, model, processor;

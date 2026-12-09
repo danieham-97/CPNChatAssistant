@@ -10,15 +10,19 @@ function plain(html) {
   element.innerHTML = String(html || "").replace(/<[^>]*>/g, " ");
   return element.value.replace(/\s+/g, " ").trim();
 }
-function passage(text, topicWords) {
+function passage(text, topic) {
+  const words = topic.toLowerCase().split(/\s+/);
   const sentences = text.match(/[^.!?]+(?:[.!?](?=\s|$)|$)/g) || [];
-  let best = "", score = 0;
+  let best = "", bestScore = 0;
   for (const sentence of sentences) {
     const value = sentence.trim();
-    if (value.length < 35 || value.length > 400) continue;
+    if (value.length < 30 || value.length > 440) continue;
     const lower = value.toLowerCase();
-    const matches = topicWords.filter(w => lower.includes(w)).length;
-    if (matches > score) { best = value; score = matches; }
+    const tokens = new Set(lower.match(/[a-z]+/g) || []);
+    if (!words.every(word => tokens.has(word))) continue;
+    const score = 1 + Number(lower.includes(topic.toLowerCase())) +
+      Number(/scout|look for|symptom|lesion|leaf|leaves/.test(lower));
+    if (score > bestScore) { best = value; bestScore = score; }
   }
   return best;
 }
@@ -27,7 +31,6 @@ async function searchPublisher(publisher, topic) {
   url.search = new URLSearchParams({search: topic, per_page: "4", _fields: "title,link,date,excerpt,content"});
   const response = await fetch(url, {signal: AbortSignal.timeout(12000), credentials: "omit", referrerPolicy: "no-referrer"});
   if (!response.ok) throw new Error("Publisher unavailable");
-  const words = topic.toLowerCase().match(/[a-z]{3,}/g) || [];
   const results = [];
   for (const post of await response.json()) {
     const source = new URL(post.link);
@@ -35,10 +38,9 @@ async function searchPublisher(publisher, topic) {
     const title = plain(post.title?.rendered);
     if (!title) continue;
     const body = plain(post.content?.rendered || post.excerpt?.rendered);
-    const combined = (title + " " + body).toLowerCase();
-    if (!words.every(word => combined.includes(word))) continue;
-    results.push({title, url: source.href, publisher: publisher.name, date: String(post.date || "").slice(0,10),
-      note: passage(body, words)});
+    const note = passage(body, topic);
+    if (!note && !title.toLowerCase().includes(topic.toLowerCase())) continue;
+    results.push({title, url: source.href, publisher: publisher.name, date: String(post.date || "").slice(0,10), note});
   }
   return results;
 }
@@ -50,5 +52,8 @@ export async function liveSearch(topic) {
     const weight = r => Number(r.title.toLowerCase().includes(topic.toLowerCase())) * 2 + Number(Boolean(r.note));
     return weight(b) - weight(a) || b.date.localeCompare(a.date);
   });
-  return {results: sorted.slice(0, 4), available: available.length, total: publishers.length};
+  const firstByPublisher = new Map();
+  for (const hit of sorted) if (!firstByPublisher.has(hit.publisher)) firstByPublisher.set(hit.publisher, hit);
+  return {results: [...new Set([...firstByPublisher.values(), ...sorted])].slice(0, 4),
+    available: available.length, total: publishers.length};
 }

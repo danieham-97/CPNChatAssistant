@@ -374,7 +374,7 @@ function setPending(b) {
   for (const id of ["send", "newChat", "attach", "contextBtn"])
     $(id).disabled = b;
   $("question").readOnly = b;
-  $("enableAI").disabled = b && !state.loadingAI;
+  $("enableAI").disabled = b && !state.loadingAI && !aiReady();
   $("webSearch").disabled = b;
   document
     .querySelectorAll(".guide-card,.choices button")
@@ -574,7 +574,7 @@ function localAnswer(q, action, photo) {
         {
           text: [
             state.photoNote,
-            "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms. Enable on-device AI for a description of visible features.",
+            aiReady() ? "Choose a reference below to compare it with your photo." : "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms, or enable AI for a description of visible features.",
           ]
             .filter(Boolean)
             .join(" "),
@@ -804,7 +804,11 @@ async function answerQuestion(q, action, photo, previous) {
   const saved = cited && {note: cited.text, ...result.sources[cited.refs[0] - 1]};
   const online = (result.web?.results || []).filter(r => r.note);
   const current = /\b(latest|recent|today|current|outbreak|this (?:year|week|month))\b/i.test(q);
-  const sources = current ? online : [saved, ...online].filter(Boolean);
+  const wantsReports = current || /\b(search|news|reports?|articles?|research|studies|published|web)\b/i.test(q);
+  const sources = wantsReports || !saved ? online : [saved];
+  if (current && online.length) {
+    result.notice = "These reports describe conditions in the locations and on the dates their publishers give.";
+  }
   if (!sources.length && !photo) {
     result.notice = "There is no source passage for an AI answer. Try a more specific crop topic" +
       ($("webSearch").checked ? " or open a resource below." : " or turn on live search.");
