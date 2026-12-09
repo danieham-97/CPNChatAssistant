@@ -531,7 +531,7 @@ function localAnswer(q, action, photo) {
     );
   if (
     !g &&
-    !/(spray|treat|rate|fungicide|insecticide|manage|threshold|forecast|outbreak|map|current|control|dose|yield|prevent|where|resistan|economic|loss|when|weather|price|cost)/i.test(
+    !/(spray|treat|rate|fungicide|insecticide|manage|threshold|forecast|outbreak|map|current|control|dose|yield|prevent|where|resistan|economic|loss|when(?!\s+(scouting|checking|examining|looking)\b)|weather|price|cost)/i.test(
       q,
     )
   )
@@ -641,6 +641,7 @@ function comparison(result, photo, node) {
 }
 function responseView(result, photo) {
   const node = message("assistant");
+  if (result.notice) node.append(el("p", null, result.notice));
   const language = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(
     result.language || "",
   )
@@ -785,13 +786,15 @@ async function submit(text, action = {}) {
           try {
             error = (await resp.json()).detail;
           } catch {}
-          throw new Error(
-            typeof error === "string"
-              ? error
-              : "Live research is temporarily unavailable.",
-          );
+          const detail = typeof error === "string"
+            ? error
+            : "Live research is temporarily unavailable.";
+          if (resp.status !== 429 && resp.status < 500) throw new Error(detail);
+          result = localAnswer(q, action, photo);
+          result.notice = detail + " This reply uses the saved CPN field guide.";
+        } else {
+          result = await resp.json();
         }
-        result = await resp.json();
       } finally {
         clearTimeout(timer);
       }
