@@ -6,6 +6,7 @@ import binascii
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -43,10 +44,8 @@ CAPACITY = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT_CHATS", "4")))
 hits = defaultdict(deque)
 app = FastAPI(title="CPN Field Guide", docs_url=None, redoc_url=None, openapi_url=None)
 rejected_key_digest = None
-LIVE_AUTH_MESSAGE = (
-    "OpenAI could not authenticate this site's API key. "
-    "Reload the page to search the CPN field guide and compare reference photos."
-)
+LIVE_AUTH_MESSAGE = "OpenAI could not authenticate this site's API key."
+logger = logging.getLogger("uvicorn.error")
 
 
 class Turn(BaseModel):
@@ -124,6 +123,13 @@ def live_available():
     return bool(key and hashlib.sha256(key.encode()).digest() != rejected_key_digest)
 
 
+def diagnostic_id(value):
+    if isinstance(value, str) and not value.startswith("sk-"):
+        if re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,80}", value):
+            return value
+    return "unknown"
+
+
 def provider(payload):
     global rejected_key_digest
     key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -139,11 +145,32 @@ def provider(payload):
         with urlopen(req, timeout=70) as response:
             data = json.load(response)
     except HTTPError as error:
-        if error.code != 401:
-            raise
-        error.close()
-        rejected_key_digest = hashlib.sha256(key.encode()).digest()
-        raise HTTPException(503, LIVE_AUTH_MESSAGE) from None
+        with error:
+            try:
+                detail = json.loads(error.read(8192)).get("error")
+            except (ValueError, AttributeError):
+                detail = None
+        detail = detail if isinstance(detail, dict) else {}
+        code = detail.get("code")
+        # Provider messages can echo credentials or user input. Only log identifiers.
+        logger.warning(
+            "OpenAI Responses HTTP %d (code=%s, param=%s)",
+            error.code, diagnostic_id(code), diagnostic_id(detail.get("param")),
+        )
+        if error.code == 401:
+            rejected_key_digest = hashlib.sha256(key.encode()).digest()
+            message = LIVE_AUTH_MESSAGE
+        elif code in ("insufficient_quota", "billing_hard_limit_reached"):
+            message = "Live research is paused because the OpenAI API project has reached its usage quota."
+        elif error.code == 429:
+            message = "OpenAI is limiting requests. Try live research again in a moment."
+        elif error.code == 403 or code == "model_not_found":
+            message = "The OpenAI API project does not have access to the requested model or feature."
+        elif error.code == 400:
+            message = "OpenAI rejected the live research request configuration."
+        else:
+            message = "The OpenAI service could not complete the live research request."
+        raise HTTPException(503, message) from None
     if data.get("status") not in ("completed", None) or data.get("error"):
         raise RuntimeError("Incomplete model response")
     return data
@@ -569,7 +596,8 @@ async def chat(request: Request):
     async with CAPACITY:
         try:
             output = await asyncio.to_thread(answer, q, photo)
-        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, TypeError):
+        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, TypeError) as error:
+            logger.warning("Live answer failed (%s)", type(error).__name__)
             raise HTTPException(
                 502,
                 "The research service could not complete this answer. Retry or browse the resource directory.",

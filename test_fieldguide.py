@@ -227,6 +227,26 @@ class FieldGuideTests(unittest.TestCase):
             service.os.environ["OPENAI_API_KEY"] = "replacement-test-value"
             self.assertTrue(client.get("/api/status").json()["live"])
 
+    def test_live_provider_errors_explain_quota_and_rate_limits(self):
+        for code, description in [
+            ("insufficient_quota", "usage quota"),
+            ("rate_limit_exceeded", "limiting requests"),
+        ]:
+            with self.subTest(code=code):
+                body = json.dumps({"error": {"code": code, "message": "private input"}})
+                error = HTTPError("", 429, "", {}, io.BytesIO(body.encode()))
+                with (
+                    patch.dict(service.os.environ, {"OPENAI_API_KEY": "test-key"}),
+                    patch.object(service, "urlopen", side_effect=error),
+                    self.assertLogs(service.logger, level="WARNING") as logs,
+                ):
+                    response = TestClient(service.app).post(
+                        "/api/chat", json={"message": "How do I recognize gray leaf spot?"}
+                    )
+                self.assertEqual(response.status_code, 503)
+                self.assertIn(description, response.json()["detail"])
+                self.assertNotIn("private input", response.text + str(logs.output))
+
     def test_no_key_and_invalid_images(self):
         client = TestClient(service.app)
         with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
