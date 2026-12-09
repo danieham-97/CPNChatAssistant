@@ -1384,7 +1384,7 @@ async function answerQuestion(q, action, photo, previous) {
 async function replyToTurn(q, action, photo, previous, fresh) {
   const asksForOffice = /\b(?:local|county|cooperative) extension(?: office| group| contact)?\b|\bextension (?:office|agent|contact)\b/i.test(q);
   let location = action.location;
-  if (!location && state.referral && !fresh && !action.vote && !action.guide && looksLikeLocation(q)) {
+  if (!location && state.referral && !fresh && !action.vote && !action.guide && !action.interpretPhoto && looksLikeLocation(q)) {
     const names = await getStates();
     const parsed = parseLocation(q, state.referral, names);
     const field = fieldTerms(q);

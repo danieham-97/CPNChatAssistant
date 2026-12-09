@@ -42,7 +42,7 @@ export function parseLocation(text, known, names) {
 }
 export function looksLikeLocation(text) {
   return text.length <= 90 && /^[\p{L} .,'’;-]+$/u.test(text) &&
-    !/\b(why|how|what|which|when|where|thanks?|please|search|help|wilting|dying|leaves|recommend|spray|treat|disease|skip)\b/i.test(text);
+    !/\b(why|how|what|which|when|where|describe|interpret|compare|photo|features|diagnosis|lookalikes|thanks?|please|search|help|wilting|dying|leaves|recommend|spray|treat|disease|skip)\b/i.test(text);
 }
 function officeMatches(offices, county) {
   return offices.filter(o => officeKey(o.name) === countyKey(county));

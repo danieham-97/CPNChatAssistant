@@ -1,3 +1,4 @@
+import {looksLikeLocation} from "../extension.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -41,4 +42,9 @@ test("named and scientific searches cite the source and provide management conte
   assert.ok(
     out.paragraphs.some((p) => p.heading === "Management considerations"),
   );
+});
+
+test("a photo follow-up remains a field question during an office referral", () => {
+  assert.equal(looksLikeLocation("Describe and interpret the visible features in my field photo."), false);
+  assert.equal(looksLikeLocation("Ames, Iowa"), true);
 });
