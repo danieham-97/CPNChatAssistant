@@ -57,7 +57,7 @@ export function diagnosticFamily(e) {
   return "";
 }
 export function photoCandidates(scores, entries, crop) {
-  const guide = new Map(entries.map((e) => [e.id, e]));
+  const guide = new Map(entries.filter(e => e.photos !== 0).map((e) => [e.id, e]));
   const control = scores.find(([id]) => id === "other")?.[1] ?? -1;
   const eligible = scores.filter(
     ([id]) => guide.has(id) && (!crop || guide.get(id).crop === crop),

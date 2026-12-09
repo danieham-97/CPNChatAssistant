@@ -3,11 +3,11 @@ const crops = new Set(("corn soybean wheat tomato potato cotton rice barley oat 
   "sunflower peanut pea bean lentil chickpea onion garlic pepper grape apple pear peach cherry plum " +
   "orange citrus lemon banana cassava yam carrot beet sugarbeet radish lettuce cabbage kale broccoli " +
   "cucumber squash pumpkin zucchini melon watermelon strawberry blueberry raspberry avocado tobacco " +
-  "millet flax hemp clover spinach eggplant pecan walnut sweetpotato turfgrass azalea boxwood pine coconut palm tuliptree viburnum mango olive sugarcane rose oak hibiscus orchid").split(" "));
+  "cranberry millet flax hemp clover spinach eggplant pecan walnut sweetpotato turfgrass azalea boxwood pine coconut palm tuliptree viburnum mango olive sugarcane rose oak hibiscus orchid").split(" "));
 const aliases = {
   insects:"insect", bugs:"bug", beetles:"beetle", aphids:"aphid", mites:"mite", larvae:"larva", nymphs:"nymph", eggs:"egg", caterpillars:"caterpillar", wings:"wing", tunnels:"tunnel",
   maize:"corn", soy:"soybean", soya:"soybean", soybeans:"soybean", tomatoes:"tomato", potatoes:"potato",
-  strawberries:"strawberry", blueberries:"blueberry", raspberries:"raspberry", cherries:"cherry",
+  cranberries:"cranberry", strawberries:"strawberry", blueberries:"blueberry", raspberries:"raspberry", cherries:"cherry",
   grey:"gray", foliage:"leaf", leaves:"leaf", leaflets:"leaf", spots:"spot", specks:"spot", spotting:"spot",
   lesions:"lesion", patches:"patch", streaks:"streak", stripes:"stripe", striped:"stripe", bands:"stripe",
   orangeish:"orange", yellowed:"yellow", yellowing:"yellow", chlorotic:"yellow", chlorosis:"yellow",

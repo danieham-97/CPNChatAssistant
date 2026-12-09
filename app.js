@@ -1,7 +1,8 @@
 "use strict";
 import data from "./directory.js";
+import {cpnSearchLink} from "./cpn-search.js";
 import {startAI, stopAI, aiReady, askAI} from "./device-ai.js";
-import {emptyCase, updateCase, loadAtlas, candidateEntries, assessment, isFieldReply, adviceRequest} from "./field-case.js";
+import {emptyCase, updateCase, loadAtlas, resolveNamedHost, candidateEntries, assessment, isFieldReply, adviceRequest} from "./field-case.js";
 import {analyzePhoto, wantsPhotoID, photoCandidates, diagnosticFamily} from "./photo-id.js";
 import {liveSearch} from "./live-search.js";
 import {fieldTerms, fieldWords, guideSearchWords, searchPlan, symptomIndex} from "./field-search.js";
@@ -176,6 +177,38 @@ function photoCredit(p) {
   if (p.original) box.append(" · ", link("Scientific collection", p.original));
   return box;
 }
+async function browseCoverage(cpnOnly) {
+  try {
+    const atlas = await loadAtlas();
+    const entries = atlas.filter(e => cpnOnly ? e.cpnArticle || e.publisher === "Crop Protection Network" : e.photos > 0);
+    const label = el("label", null, "Find a crop, disease or pest");
+    const input = el("input");
+    input.type = "search";
+    label.append(input);
+    const count = el("p"), list = el("ul");
+    count.setAttribute("role", "status");
+    function render() {
+      const query = fieldWords(input.value);
+      const matches = entries.filter(e => {
+        const terms = fieldWords([e.crop, e.title, e.organism, ...(e.aliases || []), e.kind].join(" "));
+        return query.every(w => terms.includes(w));
+      });
+      count.textContent = matches.length + " matching crop and condition entries";
+      list.replaceChildren(...matches.map(e => {
+        const li = el("li");
+        const support = e.photos ? "Photo comparison" : e.support === "resource" ? "Resource mention" : "Field guide";
+        li.append(link(e.title + " · " + e.crop, e.cpnGuide || e.source));
+        if (cpnOnly) li.append(" · " + support + (e.kind === "Abiotic lookalike" ? " · Abiotic lookalike" : ""));
+        return li;
+      }));
+    }
+    input.oninput = render;
+    render();
+    openDialog(cpnOnly ? "CPN identification coverage" : "Photo ID coverage", label, count, list);
+  } catch {
+    status("The field guide could not load. Please try again.");
+  }
+}
 function about() {
   const body = el("div");
   body.append(
@@ -196,49 +229,9 @@ function about() {
     if (links.children.length) links.append(" · ");
     links.append(link(name, url));
   }
-  body.append(
-    links,
-    btn(
-      "Browse photo ID coverage",
-      async () => {
-        try {
-          const entries = await loadAtlas();
-          const label = el("label", null, "Find a crop, disease or pest"),
-            input = el("input");
-          input.type = "search";
-          label.append(input);
-          const count = el("p"),
-            list = el("ul");
-          count.setAttribute("role", "status");
-          const render = () => {
-            const query = fieldWords(input.value);
-            const matches = entries.filter((e) =>
-              query.every((w) =>
-                fieldWords(
-                  [e.crop, e.title, e.organism || "", e.kind].join(" "),
-                ).includes(w),
-              ),
-            );
-            count.textContent =
-              matches.length + " matching crop and condition entries";
-            list.replaceChildren(
-              ...matches.map((e) => {
-                const li = el("li");
-                li.append(link(e.title + " · " + e.crop, e.source));
-                return li;
-              }),
-            );
-          };
-          input.oninput = render;
-          render();
-          openDialog("Photo ID coverage", label, count, list);
-        } catch {
-          status("The photo guide could not load. Please try again.");
-        }
-      },
-      "secondary",
-    ),
-  );
+  body.append(links,
+    btn("Browse CPN identification coverage", () => browseCoverage(true), "secondary"),
+    btn("Browse photo ID coverage", () => browseCoverage(false), "secondary"));
   body.append(
     el("h3", null, "Using photos"),
     el(
@@ -320,12 +313,13 @@ const catalog = [...data.catalog, ...guideRows].map(row => {
   const words = guide ? guideSearchWords(guide) : new Set(fieldWords(row.title));
   const slug = row.url.split("/encyclopedia/")[1];
   for (const word of fieldWords(symptomIndex[slug])) words.add(word);
-  return {...row, words: [...new Set([...terms(row.title + " " + row.kind), ...words])],
+  const body = data.vocabulary.get(row.url) || new Set();
+  return {...row, body, words: [...new Set([...terms(row.title + " " + row.kind), ...words])],
     crop: guide?.crop.toLowerCase() || fieldTerms(row.title).crop};
 });
 const freq = new Map();
 for (const r of catalog)
-  for (const w of new Set(r.words)) freq.set(w, (freq.get(w) || 0) + 1);
+  for (const w of new Set([...r.words, ...r.body])) freq.set(w, (freq.get(w) || 0) + 1);
 function ranked(q, kind = "") {
   const words = [...new Set([...terms(q), ...fieldWords(q).filter(w => !stop.has(w))])];
   const field = fieldTerms(q);
@@ -333,13 +327,17 @@ function ranked(q, kind = "") {
   if (!words.length) return q.trim() ? [] : rows;
   return rows
     .map((r) => {
-      if (field.crop && (r.crop || field.signs.length) && !r.words.includes(field.crop)) return {r, rank: 0};
-      if (field.signs.length && !field.signs.some(w => r.words.includes(w))) return {r, rank: 0};
-      const overlaps = words.filter((w) => r.words.includes(w));
-      const rank = overlaps.reduce(
-        (s, w) => s + Math.log(1 + catalog.length / (1 + (freq.get(w) || 0))),
-        0,
-      );
+      const has = w => r.words.includes(w) || r.body.has(w) || r.body.has(w + "s");
+      if (field.crop && r.crop && r.crop !== field.crop && !r.words.includes(field.crop)) return {r, rank: 0};
+      if (field.crop && field.signs.length && !has(field.crop)) return {r, rank: 0};
+      if (field.signs.length && !field.signs.some(has)) return {r, rank: 0};
+      let rank = 0;
+      for (const w of words) {
+        if (!has(w)) continue;
+        const weight = Math.log(1 + catalog.length / (1 + (freq.get(w) || 0)));
+        rank += weight * (r.words.includes(w) ? 2.8 : 1);
+      }
+      if (words.every(has)) rank *= 2;
       return { r, rank };
     })
     .filter((x) => x.rank > 0)
@@ -347,9 +345,10 @@ function ranked(q, kind = "") {
     .map((x) => x.r);
 }
 function resLink(r) {
-  const a = link("", r.url, "resource");
+  const missing = data.missing.has(r.url);
+  const a = link("", missing ? cpnSearchLink(r.title) : r.url, "resource");
   a.append(
-    el("small", null, [cleanKind(r.kind), r.date].filter(Boolean).join(" · ")),
+    el("small", null, [cleanKind(r.kind), r.date, missing ? "Find a related CPN source" : ""].filter(Boolean).join(" · ")),
   );
   const t = el("strong", null, r.title);
   t.append(icon("external"));
@@ -380,6 +379,7 @@ function renderDirectory() {
       return item;
     }),
   );
+  $("cpnLibrarySearch").href = cpnSearchLink($("find").value);
   $("more").hidden = rows.length <= state.shown;
 }
 $("find").oninput = $("filterKind").onchange = () => {
@@ -975,6 +975,21 @@ async function photoIdentification(photo, q, entries) {
     return uncertain(
       "The photo reference guide could not load. Please try again.",
     );
+  const named = candidateEntries(entries, field, q).filter(hit => hit.named);
+  const longest = Math.max(0, ...named.map(hit => hit.specificity));
+  const requested = named.filter(hit => hit.specificity === longest).map(hit => hit.entry);
+  if (requested.length && requested.every(e => e.photos === 0)) {
+    const result = assessment(field, requested, {mode: "named"});
+    result.paragraphs.unshift({
+      heading: "Photo identification",
+      text: "The photo guide has no labeled comparison for " + requested[0].title +
+        ". The CPN source below can help you investigate the possibility.",
+      refs: [],
+    });
+    field.candidates = requested.map(e => e.id);
+    result.noAIAnswer = true;
+    return result;
+  }
   status("Comparing your photo with field-guide images…");
   let scores;
   try {
@@ -1013,7 +1028,7 @@ async function photoIdentification(photo, q, entries) {
     return result;
   }
   if (!matches.length) {
-    const covered = !field.crop || entries.some((e) => e.crop === field.crop);
+    const covered = !field.crop || entries.some((e) => e.photos > 0 && e.crop === field.crop);
     if (
       !covered &&
       /\b(?:bug|insect|beetle|caterpillar|aphid|mite|larva|moth)\b/i.test(q)
@@ -1099,7 +1114,12 @@ async function photoIdentification(photo, q, entries) {
 function textAssessment(q, entries, previousCase) {
   const field = state.caseFile;
   const namedOrSymptoms = candidateEntries(entries, field, q);
-  const named = namedOrSymptoms.filter((x) => x.named);
+  const maxName = Math.max(0, ...namedOrSymptoms.map(x => x.specificity));
+  const named = namedOrSymptoms.filter(x => x.named && x.specificity === maxName);
+  if (named.length > 1 && !field.crop && new Set(named.map(x => x.entry.crop)).size > 1) {
+    return {paragraphs:[{heading:"Which crop is affected?",text:"CPN and the field guide list this name on more than one host. Include the crop with the condition name to see its guidance.",refs:[]}],
+      referenceLinks:named.map(({entry:e})=>({title:e.title+" · "+e.crop,url:e.cpnGuide || e.source})), sources:[]};
+  }
   const previous = field.candidates
     .map((id) => entries.find((e) => e.id === id))
     .filter(Boolean);
@@ -1140,7 +1160,7 @@ function textAssessment(q, entries, previousCase) {
     const words = new Set(fieldWords(primary.title + " " + primary.mark));
     const peers = entries.filter(
       (e) =>
-        e.id !== primary.id &&
+        e.support !== "resource" && e.id !== primary.id &&
         e.crop === primary.crop &&
         family &&
         diagnosticFamily(e) === family,
@@ -1164,10 +1184,14 @@ function textAssessment(q, entries, previousCase) {
     management: adviceRequest(q),
   });
   result.matchTopic = matches.length === 1 ? matches[0] : null;
-  result.referenceLinks = matches.map((e) => ({
-    title: "Reference photos · " + e.title,
-    url: e.example || e.source,
-  }));
+  if (matches[0]?.support === "resource") {
+    result.external = {title: "Search CPN for " + matches[0].title, url: cpnSearchLink(matches[0].title)};
+  } else {
+    result.referenceLinks = matches.map(e => ({
+      title: (e.photos ? "Reference photos · " : "Read the field guide · ") + e.title,
+      url: e.example || e.cpnGuide || e.source,
+    }));
+  }
   return result;
 }
 
@@ -1186,7 +1210,7 @@ async function answerQuestion(q, action, photo, previous) {
   const previousCase = state.caseFile;
   const selected =
     fieldTerms(state.crop).crop || state.crop.trim().toLowerCase();
-  state.caseFile = updateCase(previousCase, q, selected);
+
   const identified = Boolean(action.identify && photo);
   const research =
     /\b(latest|current|recent|forecast|outbreak|reports?|news|articles?|publications?|maps?|weather|search|resource directory)\b/i.test(
@@ -1198,6 +1222,8 @@ async function answerQuestion(q, action, photo, previous) {
   } catch {
     /* The saved scouting guides remain available. */
   }
+  const host = resolveNamedHost(q, entries, previousCase.crop || selected);
+  state.caseFile = updateCase(previousCase, q, selected, false, host);
   const rejected = q
     .toLowerCase()
     .match(
@@ -1250,6 +1276,17 @@ async function answerQuestion(q, action, photo, previous) {
   const topic = plan.topic;
   state.lastFieldSearch = plan;
   result ||= localAnswer(q, action, photo, plan.topic);
+  if (result.photo?.id) {
+    const cpnGuide = entries.find(e => e.id === result.photo.id)?.cpnGuide;
+    if (cpnGuide) result.referenceLinks = [{title:"Read the CPN encyclopedia entry", url:cpnGuide}];
+  }
+  if (result.fieldAssessment && result.noAIAnswer && !result.matchTopic && !result.resources?.length) {
+    const observation = [state.caseFile.crop, ...state.caseFile.signs, ...state.caseFile.parts].filter(Boolean).join(" ");
+    if (observation) {
+      result.resources = ranked(observation).filter(r => data.vocabulary.has(r.url) && !data.missing.has(r.url)).slice(0, 3);
+      result.external = {title: "Search the CPN library for " + observation, url: cpnSearchLink(observation)};
+    }
+  }
   if ($("webSearch").checked) {
     const web = {
       topic,

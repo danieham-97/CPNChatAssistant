@@ -60,13 +60,11 @@ specifics["potato-early-blight"] = specifics.blight;
 let atlasPromise;
 export function loadAtlas() {
   if (!atlasPromise)
-    atlasPromise = fetch(
-      new URL("./data/diagnostic-atlas.json", import.meta.url),
-    )
-      .then((r) => {
-        if (!r.ok) throw Error("Field guide unavailable");
-        return r.json();
-      })
+    atlasPromise = Promise.all(["diagnostic-atlas", "cpn-conditions"].map(async name => {
+      const response = await fetch(new URL("./data/" + name + ".json", import.meta.url));
+      if (!response.ok) throw Error("Field guide unavailable");
+      return response.json();
+    })).then(groups => groups.flat())
       .catch((e) => {
         atlasPromise = null;
         throw e;
@@ -103,13 +101,13 @@ export const adviceRequest = (q) =>
     q,
   );
 
-export function updateCase(previous, q, preferredCrop = "", fresh = false) {
+export function updateCase(previous, q, preferredCrop = "", fresh = false, namedHost) {
   const parsed = fieldTerms(q);
   const stated = q.match(
     /\b(?:my (?:crop|plant|tree) is|the (?:crop|host) is|what(?:'s|’s| is) wrong with my)\s+(?:(?:a|an)\s+)?([a-z]+(?:[- ][a-z]+)?)[?.!]?$/i,
   )?.[1];
   const crop =
-    parsed.crop || stated?.toLowerCase() || previous.crop || preferredCrop;
+    (namedHost ?? parsed.crop) || stated?.toLowerCase() || previous.crop || preferredCrop;
   const reset = crop && previous.crop && crop !== previous.crop;
   const s =
     reset || fresh
@@ -167,19 +165,45 @@ export function isFieldReply(q) {
     timeRE.test(q),
   );
 }
-function normalized(text) {
-  return fieldWords(text).join(" ");
+function normalizedName(text) {
+  const words = String(text || "").toLowerCase().match(/[a-z]+/g) || [];
+  return words.flatMap(w => fieldWords(w)).map(word =>
+    word.length > 3 && word.endsWith("s") && !/(ss|is|us|ps)$/.test(word) ? word.slice(0, -1) : word
+  ).join(" ");
+}
+function matchedLabel(entry, words) {
+  let best = "";
+  for (const label of [entry.title, entry.organism, ...(entry.aliases || [])]) {
+    if (!label) continue;
+    const name = normalizedName(label);
+    if (name.length > best.length && words.includes(" " + name + " ")) best = name;
+  }
+  return best;
+}
+
+// A plant name within an organism name is not necessarily the host in the question.
+export function resolveNamedHost(q, entries, previousCrop) {
+  const detected = fieldTerms(q).crop;
+  if (!detected) return;
+  const words = " " + normalizedName(q) + " ";
+  const hits = entries.map(e => ({e, label:matchedLabel(e, words)})).filter(x => x.label);
+  const longest = Math.max(0, ...hits.map(x => x.label.length));
+  const best = hits.filter(x => x.label.length === longest);
+  if (!best.length || !fieldWords(best[0].label).includes(detected)) return;
+  const remainingHost = fieldTerms(words.replace(" " + best[0].label + " ", " ")).crop;
+  if (remainingHost) return remainingHost;
+  const hosts = [...new Set(best.map(x => x.e.crop))];
+  if (hosts.includes(previousCrop)) return previousCrop;
+  return hosts.includes(detected) ? detected : hosts.length === 1 ? hosts[0] : "";
 }
 export function candidateEntries(entries, s, q) {
-  const words = " " + normalized(q) + " ";
+  const words = " " + normalizedName(q) + " ";
   const scores = [];
   for (const e of entries) {
     if (s.crop && e.crop !== s.crop) continue;
-    const title = normalized(e.title),
-      scientific = normalized(e.organism || "");
-    const named =
-      words.includes(" " + title + " ") ||
-      (scientific && words.includes(" " + scientific + " "));
+    const specificity = matchedLabel(e, words).length;
+    const named = specificity > 0;
+    if (e.support === "resource" && !named) continue;
     if (s.excludedIds.includes(e.id)) continue;
     const terms = new Set(
       fieldWords(
@@ -189,7 +213,7 @@ export function candidateEntries(entries, s, q) {
     const signs = s.signs.filter((w) => terms.has(w));
     if (!named && (signs.length === 0 || !s.crop)) continue;
     const score =
-      (named ? 40 : 0) +
+      (named ? 40 + specificity : 0) +
       signs.reduce(
         (t, w) =>
           t + (/^(?:brown|yellow|black|dark|spot|white|red)$/.test(w) ? 1 : 3),
@@ -198,7 +222,7 @@ export function candidateEntries(entries, s, q) {
       s.parts.filter((w) => terms.has(w)).length -
       s.excluded.filter((w) => terms.has(w)).length * 2;
     if (named || (score >= 3 && (signs.length >= 2 || score >= 4)))
-      scores.push({ entry: e, score, named, signs });
+      scores.push({ entry: e, score, named, specificity, signs });
   }
   return scores.sort(
     (a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title),
@@ -223,6 +247,8 @@ function nextQuestion(s, pest) {
 function focusedCheck(e) {
   const name = e.title.toLowerCase();
   if (specifics[e.id]?.[0]) return specifics[e.id][0];
+  if (/nematode/.test(name))
+    return "Compare roots and growth on affected and nearby healthy plants. Ask a diagnostic clinic which samples it needs to identify nematodes.";
   if (e.kind === "Pest") {
     if (/borer|tuberworm|leafminer|leafroller|pinworm/.test(name))
       return "Look for the insect at the margin of fresh injury. Photograph the entry hole, mine or folded leaf and any insect you can see.";
@@ -252,6 +278,14 @@ export function assessment(
     pest = first?.kind === "Pest";
   const add = (heading, text, refs = []) =>
     out.paragraphs.push({ heading, text, refs });
+  if (first?.support === "resource") {
+    const refId = ref(out, first.publisher + " · " + first.title, first.source);
+    add("Covered in CPN resources", "CPN covers " + first.title + " on " + first.crop +
+      ". This source provides background. To identify it in your field, record the affected plant part, the pattern of injury and any insect you can see.", [refId]);
+    out.question = "For help confirming the cause or choosing a response, what state and town or county are you in?";
+    out.noAIAnswer = true;
+    return out;
+  }
   const counts = s.extent.match(/(\d+)\s*(?:of|out of)\s*(\d+)/);
   const proportion =
     counts && +counts[2] > 0 && +counts[1] <= +counts[2]
@@ -312,6 +346,7 @@ export function assessment(
   entries.forEach((e, i) => {
     const link = ref(out, e.publisher + " · " + e.title, e.source);
     const heading =
+      e.kind === "Abiotic lookalike" ? "Environmental or crop injury to compare" :
       mode === "photo" && entries.length === 1
         ? "Possible photo match"
         : entries.length > 1
@@ -336,6 +371,7 @@ export function assessment(
           : " One of the closer visual references. "
         : " ";
     const citations = [link];
+    if (e.cpnGuide) citations.push(ref(out, "CPN encyclopedia · " + e.title, e.cpnGuide));
     if (!e.mark && specifics[e.id]?.[0])
       citations.push(
         ref(out, "Extension field guidance · " + e.title, specifics[e.id][2]),
@@ -377,7 +413,7 @@ export function assessment(
       add("Management considerations", first.management.join(" "), [
         ref(out, first.publisher + " · " + first.title, first.source),
       ]);
-    else if (pest)
+    else if (pest && !/nematode/i.test(first.title))
       add(
         "Management considerations",
         "Record the pest count and fresh feeding injury on several plants, along with the crop stage. Check the local threshold for that crop and pest before deciding whether treatment is warranted.",
@@ -391,6 +427,6 @@ export function assessment(
       );
   }
   out.question = nextQuestion(s, pest);
-  out.noAIAnswer = entries.length > 1;
+  out.noAIAnswer = entries.length > 1 || /laboratory test|diagnostic lab|diagnostic clinic|nematode test/i.test(first.mark);
   return out;
 }
