@@ -938,3 +938,8 @@ body.embed .hero h1 {
 .web-options .help { display: block; padding-left: 1.5rem; }
 .composer-actions, .composer-actions .tools { flex-wrap: wrap; }
 #enableAI[aria-pressed="true"] { background: var(--cpn-green); color: white; }
+
+.extension-lookup { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: .75rem 0; }
+.extension-lookup label { display: grid; gap: .3rem; min-width: 0; flex: 1 1 10rem; }
+.extension-lookup input, .extension-lookup select { width: 100%; min-height: 2.75rem; }
+.office-directory { margin-top: .65rem; }

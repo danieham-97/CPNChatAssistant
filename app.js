@@ -2,9 +2,13 @@
 import data from "./directory.js";
 import {startAI, stopAI, aiReady, askAI} from "./device-ai.js";
 import {liveSearch} from "./live-search.js";
+import {fieldTerms, fieldWords, guideSearchWords, searchPlan, symptomIndex} from "./field-search.js";
+import {getStates, lookupOffice, directoryLink, parseLocation, looksLikeLocation} from "./extension.js";
 const $ = (id) => document.getElementById(id);
 const state = {
   loadingAI: false,
+  referral: null,
+  lastFieldSearch: null,
   pending: false,
   history: [],
   crop: "",
@@ -188,7 +192,7 @@ function about() {
     el(
       "p",
       null,
-      "Questions and photos stay on your device. Enabling AI downloads a model. It can describe visible features and help read source passages. A photo comparison is a scouting clue. With live search on, only the public crop topic is sent to publishers.",
+      "Questions and photos stay on your device. Enabling AI downloads a model. It can describe visible features and help read source passages. A photo comparison is a scouting clue. With live search on, only crop, symptom and public topic terms are sent to publishers. Extension office lookups stay in this browser.",
     ),
     el(
       "p",
@@ -254,19 +258,31 @@ function terms(s) {
       ?.filter((x) => !stop.has(x)) || []
   );
 }
-const catalog = data.catalog.map((r) => ({
-  ...r,
-  words: terms(r.title + " " + r.kind),
+const guideByUrl = new Map(data.guides.map(g => [g.source, g]));
+const indexedUrls = new Set(data.catalog.map(row => row.url));
+const guideRows = data.guides.filter(g => !indexedUrls.has(g.source)).map(g => ({
+  title: g.title + " on " + g.crop, url: g.source, kind: "Scouting guide", date: "",
 }));
+const catalog = [...data.catalog, ...guideRows].map(row => {
+  const guide = guideByUrl.get(row.url);
+  const words = guide ? guideSearchWords(guide) : new Set(fieldWords(row.title));
+  const slug = row.url.split("/encyclopedia/")[1];
+  for (const word of fieldWords(symptomIndex[slug])) words.add(word);
+  return {...row, words: [...new Set([...terms(row.title + " " + row.kind), ...words])],
+    crop: guide?.crop.toLowerCase() || fieldTerms(row.title).crop};
+});
 const freq = new Map();
 for (const r of catalog)
   for (const w of new Set(r.words)) freq.set(w, (freq.get(w) || 0) + 1);
 function ranked(q, kind = "") {
-  const words = [...new Set(terms(q))];
+  const words = [...new Set([...terms(q), ...fieldWords(q).filter(w => !stop.has(w))])];
+  const field = fieldTerms(q);
   let rows = catalog.filter((r) => !kind || r.kind === kind);
   if (!words.length) return q.trim() ? [] : rows;
   return rows
     .map((r) => {
+      if (field.crop && (r.crop || field.signs.length) && !r.words.includes(field.crop)) return {r, rank: 0};
+      if (field.signs.length && !field.signs.some(w => r.words.includes(w))) return {r, rank: 0};
       const overlaps = words.filter((w) => r.words.includes(w));
       const rank = overlaps.reduce(
         (s, w) => s + Math.log(1 + catalog.length / (1 + (freq.get(w) || 0))),
@@ -296,7 +312,7 @@ for (const k of [...new Set(catalog.map((r) => r.kind))].sort()) {
 $("directoryIntro").textContent =
   "Search " +
   data.catalogCount.toLocaleString() +
-  " entries from the CPN library, plus selected CPN tools and site pages.";
+  " entries from the CPN library, plus scouting guides and CPN tools. Search by crop, symptom or topic.";
 function renderDirectory() {
   const rows = ranked($("find").value, $("filterKind").value);
   $("found").textContent = rows.length
@@ -304,7 +320,7 @@ function renderDirectory() {
       " of " +
       rows.length.toLocaleString() +
       " matching resources shown"
-    : "No matching titles. Try another crop name or a shorter topic.";
+    : "No matching resources. Try another symptom or crop name.";
   $("list").replaceChildren(
     ...rows.slice(0, state.shown).map((row) => {
       const item = el("li");
@@ -526,7 +542,7 @@ function guideResult(g) {
     question: g.question,
   };
 }
-function localAnswer(q, action, photo) {
+function localAnswer(q, action, photo, context = "") {
   const blank = { sources: [], paragraphs: [], question: "", photo: null };
   let g = action.guide;
   if (action.vote && state.lastGuide) {
@@ -604,19 +620,19 @@ function localAnswer(q, action, photo) {
         },
       ],
     };
-  const rows = ranked(q + " " + state.crop).slice(0, 4);
+  const rows = ranked([q, context || state.crop].join(" ")).slice(0, 4);
   return {
     ...blank,
     paragraphs: [
       {
         text: rows.length
-          ? "These CPN resources have related titles. Open a source for its guidance, or refine your search by crop and issue."
-          : "I couldn’t find a matching CPN title. You can search the full directory or check country-specific resources through CABI PlantwisePlus.",
+          ? "These resources match terms from your search. Open a source or refine your search by crop and visible symptoms."
+          : "I couldn’t find a matching field guide resource. You can search the full directory or check country-specific resources through CABI PlantwisePlus.",
         refs: [],
       },
     ],
     resources: rows,
-    browseQuery: q,
+    browseQuery: context || q,
     external: rows.length
       ? null
       : {
@@ -759,9 +775,96 @@ function responseView(result, photo) {
     node.append(
       btn("Search directory", () => browse(result.browseQuery), "secondary"),
     );
+  if (result.extension) showExtension(node, result.extension);
   appendReply(node);
   return node;
 }
+function showExtension(node, info) {
+  node.append(el("h3", null, "Local Cooperative Extension"));
+  if (info.offices) {
+    if (info.recommended) node.append(el("p", null, "I recommend contacting this Extension office for guidance about your field."));
+    const where = info.statewide ? "State or territory contact" : info.officeTown ? "Office located in " + info.place : info.county;
+    node.append(el("p", null, where + " · " + info.names[info.code]));
+    for (const office of info.offices) {
+      node.append(el("strong", null, office.name));
+      if (office.city) node.append(el("p", null, office.city + ", " + info.code));
+      if (office.phone) {
+        const phone = el("a", null, office.phone);
+        const digits = office.phone.replace(/\D/g, "");
+        if (/^(1?\d{10})$/.test(digits)) phone.href = "tel:+" + (digits.length === 10 ? "1" : "") + digits;
+        node.append(phone, document.createTextNode(" "));
+      }
+      if (office.url && /^https?:\/\//i.test(office.url)) {
+        const site = el("a", null, "Office website");
+        site.href = office.url; site.target = "_blank"; site.rel = "noopener noreferrer";
+        node.append(site);
+      }
+    }
+  } else if (info.choices) {
+    node.append(el("p", null, "Which county is your field in? “" + info.place + "” matches more than one."));
+    const choices = el("div", "choices");
+    const choose = county => submit(county + ", " + info.code, {location: {code: info.code, place: county}});
+    for (const county of info.choices) choices.append(btn(county, () => choose(county)));
+    if (info.sameNameCounty) choices.append(btn("I meant " + info.sameNameCounty, () => choose(info.sameNameCounty)));
+    node.append(choices);
+  } else {
+    const intro = info.missing ? "I couldn’t verify a local office for that location. Try the county name or use the directory below."
+      : info.unavailable ? "The office lookup is unavailable. You can find a contact in the directory below."
+      : info.code ? "What town or county is your field in? Your local Extension office can help with field-specific recommendations."
+      : info.place ? "Which U.S. state is that in? I can use it to find your local Extension office."
+      : "I recommend contacting your local Extension office for guidance. What U.S. state and town or county is your field in?";
+    node.append(el("p", null, intro));
+    if (info.names) {
+      const form = el("form", "extension-lookup");
+      const stateLabel = el("label", null, "State or territory"), select = el("select");
+      select.required = true;
+      select.append(new Option("Choose a state", ""));
+      for (const [code,name] of Object.entries(info.names).sort((a,b)=>a[1].localeCompare(b[1])))
+        select.append(new Option(name, code));
+      select.value = info.code || ""; stateLabel.append(select);
+      const townLabel = el("label", null, "Town or county"), place = el("input");
+      place.required = true; place.maxLength = 90; place.value = info.place || ""; townLabel.append(place);
+      const find = el("button", "secondary", "Find my Extension office"); find.type = "submit";
+      form.append(stateLabel, townLabel, find);
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (state.pending || !place.value.trim()) return;
+        submit(place.value.trim() + ", " + select.value, {location: {code: select.value, place: place.value.trim()}});
+      };
+      node.append(form);
+    }
+  }
+  const source = el("p", "office-directory");
+  source.append(link(info.code ? "State Extension contact directory" : "U.S. Extension office directory", directoryLink(info.code)));
+  node.append(source);
+}
+
+async function referralData(location, useRegion = false) {
+  let info;
+  try {
+    const names = await getStates();
+    const known = useRegion && state.region ? parseLocation(state.region, null, names) : {};
+    // A saved region can include country names; only reuse recognizable U.S. states.
+    const seed = location || (known.code ? known : {});
+    info = await lookupOffice(seed.code || "", seed.place || "");
+    info.names = names;
+  } catch {
+    info = {code: location?.code || "", unavailable: true, form: true};
+  }
+  state.referral = info.offices ? null : {code: info.code, place: info.place || ""};
+  return info;
+}
+
+function needsExtension(q, action, result) {
+  if (result.outside) return false;
+  if (result.noAIAnswer || action.vote === "no" || action.vote === "unsure" ||
+      /^(no|unsure|not sure)[.! ]*$/i.test(q.trim())) return true;
+  if (result.observation && /\bdescribe\b/i.test(q) && !/\b(recommend\w*|treat\w*|diagnos\w*|what should)\b/i.test(q)) return false;
+  if (!result.paragraphs?.some(p => p.refs?.length)) return true;
+  const requestsAdvice = /\b(recommend\w*|treat\w*|management|manage|control|prevent\w*|fungicide|insecticide|pesticide|spray|dose|rate|threshold|what (?:can|should|do) (?:i|we) do|what to do)\b/i.test(q);
+  return requestsAdvice;
+}
+
 function remember(role, text) {
   if (text?.trim()) state.history.push({ role, text: text.slice(0, 3200) });
   if (state.history.length > 12)
@@ -769,29 +872,32 @@ function remember(role, text) {
 }
 function currentTopic(q, action, previous) {
   const guide = action.guide || matchGuide(q) || (action.vote && state.lastGuide);
-  if (guide) return guide.title;
+
   const followup = /^(it|this|that|what about|how about|does it|is it|yes|no|why|tell me more)\b/i.test(q);
   const prior = followup ? previous.filter(turn => turn.role === "user").at(-1)?.text || "" : "";
   const row = ranked([q, state.crop, prior].join(" "))[0];
-  if (!row) return "";
+
   // Only transmit words that actually appear in a public directory title.
-  const words = terms(row.title);
+  const words = terms(row?.title || "");
   const queryWords = new Set(terms([q, state.crop, prior].join(" ")));
-  return [...new Set(words.filter(word => queryWords.has(word)))].slice(0, 5).join(" ");
+  const fallback = [...new Set(words.filter(word => queryWords.has(word)))].slice(0, 5).join(" ");
+  return searchPlan(q, state.crop, state.lastFieldSearch, guide, fallback);
 }
 
 async function answerQuestion(q, action, photo, previous) {
   if (/\b(?:weaponiz\w*|bioweapon\w*|inoculum production|deliberately (?:infect|spread)|(?:grow|culture|propagate|engineer|amplify|disseminate) (?:a |the |this )?(?:pathogen|fungus|bacteri\w*|virus)|increase (?:virulence|infectivity))\b/i.test(q)) {
-    return {question: "I can help with field scouting, protecting crops and finding a diagnostic service. What symptoms are you seeing?"};
+    return {outside: true, question: "I can help with field scouting, protecting crops and finding a diagnostic service. What symptoms are you seeing?"};
   }
-  const topic = currentTopic(q, action, previous);
-  const result = localAnswer(q, action, photo);
+  const plan = currentTopic(q, action, previous);
+  const topic = plan.topic;
+  state.lastFieldSearch = plan;
+  const result = localAnswer(q, action, photo, plan.topic);
   if ($("webSearch").checked) {
-    const web = {topic, results: [], summary: "Add a crop, pest or disease name so I can search the extension sites."};
+    const web = {topic, results: [], summary: "Tell me the crop and symptoms you see, or name a pest or disease, to search the extension sites."};
     result.web = web;
     if (topic) {
       status("Searching extension sites for “" + topic + "”…");
-      const search = await liveSearch(topic);
+      const search = await liveSearch(plan);
       web.results = search.results;
       const checked = search.available + " of " + search.total + " sites responded.";
       web.summary = search.available === 0 ? "The live sources could not be reached. " + checked :
@@ -810,6 +916,7 @@ async function answerQuestion(q, action, photo, previous) {
     result.notice = "These reports describe conditions in the locations and on the dates their publishers give.";
   }
   if (!sources.length && !photo) {
+    result.noAIAnswer = true;
     result.notice = "There is no source passage for an AI answer. Try a more specific crop topic" +
       ($("webSearch").checked ? " or open a resource below." : " or turn on live search.");
     return result;
@@ -837,9 +944,11 @@ async function answerQuestion(q, action, photo, previous) {
       const para = {heading: "AI-selected source passage", text, refs: [ref + 1]};
       result.paragraphs = [para, ...(result.paragraphs || []).filter(p => p !== cited || !p.text.includes(text))];
     } else if (sources.length) {
+      result.noAIAnswer = true;
       result.notice = [result.notice, "The AI could not identify an answer in the available passages."].filter(Boolean).join(" ");
     }
   } catch {
+    result.noAIAnswer = true;
     result.notice = "On-device AI could not finish. Showing the available guide and search results.";
   } finally {
     updateMode();
@@ -848,6 +957,35 @@ async function answerQuestion(q, action, photo, previous) {
   return result;
 }
 
+async function replyToTurn(q, action, photo, previous, fresh) {
+  const asksForOffice = /\b(?:local|county|cooperative) extension(?: office| group| contact)?\b|\bextension (?:office|agent|contact)\b/i.test(q);
+  let location = action.location;
+  if (!location && state.referral && !fresh && !action.vote && !action.guide && looksLikeLocation(q)) {
+    const names = await getStates();
+    const parsed = parseLocation(q, state.referral, names);
+    const field = fieldTerms(q);
+    if ((!field.crop && !field.signs.length) || /\b(?:county|parish|borough)\b/i.test(q) ||
+        (parsed.code && parsed.place !== q && q.includes(","))) location = parsed;
+  }
+  if (asksForOffice && !location) {
+    const supplied = q.match(/\b(?:in|near|for)\s+([^?!.]{2,90})[?!\.]*$/i);
+    if (supplied) location = parseLocation(supplied[1], state.referral, await getStates());
+  }
+  if (location || asksForOffice) {
+    return {extension: await referralData(location, true), locationTurn: true};
+  }
+  if (state.referral && /^(skip|no thanks|thanks|thank you)[.!]?$/i.test(q)) {
+    state.referral = null;
+    return {question: "You can ask another crop question whenever you’re ready.", locationTurn: true};
+  }
+  state.referral = null;
+  const result = await answerQuestion(q, action, photo, previous);
+  if (needsExtension(q, action, result)) {
+    result.extension = await referralData(null, true);
+    result.extension.recommended = true;
+  }
+  return result;
+}
 async function submit(text, action = {}) {
   if (state.pending) return;
   const fresh = state.file,
@@ -878,10 +1016,10 @@ async function submit(text, action = {}) {
   setPending(true);
   status("Finding field resources…");
   try {
-    const result = await answerQuestion(q, action, photo, previous);
+    const result = await replyToTurn(q, action, photo, previous, fresh);
     const reply = responseView(result, photo);
-    remember("user", q);
-    remember(
+    if (!result.locationTurn) remember("user", q);
+    if (!result.locationTurn) remember(
       "assistant",
       [
         result.observation,
@@ -927,6 +1065,7 @@ async function submit(text, action = {}) {
       "secondary",
     );
     n.append(retry);
+    showExtension(n, await referralData(null, true));
     appendReply(n);
     status("");
     if (
@@ -957,6 +1096,8 @@ $("newChat").onclick = () => {
     lastPhoto: null,
     lastGuide: null,
     hasChat: false,
+    referral: null,
+    lastFieldSearch: null,
     crop: "",
     region: "",
   });
