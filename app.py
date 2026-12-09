@@ -160,6 +160,8 @@ def provider(payload):
         if error.code == 401:
             rejected_key_digest = hashlib.sha256(key.encode()).digest()
             message = LIVE_AUTH_MESSAGE
+        elif code == "credit_balance_exhausted":
+            message = "Live research is paused because this site's OpenAI API account is out of credits."
         elif code in ("insufficient_quota", "billing_hard_limit_reached"):
             message = "Live research is paused because the OpenAI API project has reached its usage quota."
         elif error.code == 429:
