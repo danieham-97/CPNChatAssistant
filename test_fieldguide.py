@@ -229,6 +229,7 @@ class FieldGuideTests(unittest.TestCase):
 
     def test_live_provider_errors_explain_quota_and_rate_limits(self):
         for code, description in [
+            ("credit_balance_exhausted", "out of credits"),
             ("insufficient_quota", "usage quota"),
             ("rate_limit_exceeded", "limiting requests"),
         ]:
