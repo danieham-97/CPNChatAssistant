@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: cpn-field-guide-staging
+    runtime: python
+    plan: free
+    buildCommand: python -m pip install -r requirements.txt && python build.py
+    startCommand: python -m uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: STAGING_PASSWORD
+        generateValue: true

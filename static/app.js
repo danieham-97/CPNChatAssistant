@@ -1,0 +1,916 @@
+"use strict";
+const data = JSON.parse(document.getElementById("dataset").textContent);
+const $ = (id) => document.getElementById(id);
+const state = {
+  live: false,
+  pending: false,
+  history: [],
+  crop: "",
+  region: "",
+  file: null,
+  lastPhoto: null,
+  lastGuide: null,
+  hasChat: false,
+  tab: "assistant",
+  shown: 20,
+};
+const iconPaths = {
+  plus: "M12 5v14M5 12h14",
+  arrow: "M4 12h15m-6-6 6 6-6 6",
+  camera:
+    "M3 7h4l2-3h6l2 3h4v13H3z M15.5 13a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0",
+  pin: "M20 10c0 6-8 11-8 11S4 16 4 10a8 8 0 1 1 16 0z M15 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  info: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M12 11v6 M12 7v.5",
+  close: "M6 6l12 12M18 6 6 18",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0 M16 16l5 5",
+  external: "M7 17 18 6M9 6h9v9",
+};
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg",
+    svg = document.createElementNS(ns, "svg"),
+    path = document.createElementNS(ns, "path");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "ico");
+  svg.setAttribute("aria-hidden", "true");
+  path.setAttribute("d", iconPaths[name]);
+  svg.append(path);
+  return svg;
+}
+document
+  .querySelectorAll("i[data-icon]")
+  .forEach((i) => i.replaceWith(icon(i.dataset.icon)));
+function el(tag, cls, txt) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (txt) n.textContent = txt;
+  return n;
+}
+function link(label, url, cls) {
+  const n = el("a", cls, label);
+  try {
+    if (new URL(url).protocol === "https:") {
+      n.href = url;
+      n.target = "_blank";
+      n.rel = "noopener noreferrer";
+      n.setAttribute("aria-description", "Opens in a new tab");
+    }
+  } catch {}
+  return n;
+}
+function img(url, alt, cls) {
+  const n = el("img", cls);
+  n.src = url;
+  n.alt = alt;
+  n.decoding = "async";
+  return n;
+}
+function btn(label, action, cls) {
+  const n = el("button", cls, label);
+  n.type = "button";
+  n.onclick = action;
+  return n;
+}
+function cleanKind(k) {
+  return k.replaceAll("_", " ").replace("Podcast-list", "Podcast");
+}
+function openDialog(title, ...items) {
+  $("dialogTitle").textContent = title;
+  $("dialogContent").replaceChildren(...items);
+  if (!$("dialog").open) $("dialog").showModal();
+  const firstInput = $("dialogContent").querySelector("input");
+  (firstInput || $("dialogTitle")).focus();
+}
+$("closeDialog").onclick = () => $("dialog").close();
+$("dialog").addEventListener("click", (e) => {
+  if (e.target === $("dialog")) $("dialog").close();
+});
+function go(tab, focusView = false) {
+  state.tab = tab;
+  const chat = tab === "assistant";
+  $("homeView").hidden = !chat || state.hasChat;
+  $("thread").hidden = !chat || !state.hasChat;
+  $("guides").hidden = !chat || state.hasChat;
+  $("composer").hidden = !chat;
+  $("modeLine").hidden = !chat;
+  $("library").hidden = chat;
+  for (const [id, active] of [
+    ["navChat", chat],
+    ["navLibrary", !chat],
+  ]) {
+    if (active) $(id).setAttribute("aria-current", "page");
+    else $(id).removeAttribute("aria-current");
+  }
+  if (!chat) renderDirectory();
+  if (focusView)
+    $(
+      chat ? (state.hasChat ? "threadTitle" : "homeTitle") : "libraryTitle",
+    ).focus();
+}
+$("navChat").onclick = () => go("assistant", true);
+$("brand").onclick = (e) => {
+  e.preventDefault();
+  go("assistant", true);
+};
+$("navLibrary").onclick = () => go("resources", true);
+function updateContext() {
+  const s = [state.crop, state.region].filter(Boolean).join(" · ");
+  $("contextLabel").textContent = s || "Crop & location";
+  $("threadContext").textContent = s;
+}
+$("contextBtn").onclick = () => {
+  const form = el("form"),
+    crop = el("input"),
+    region = el("input");
+  crop.maxLength = 100;
+  region.maxLength = 140;
+  crop.placeholder = "e.g. rice, soybean, citrus";
+  region.placeholder = "e.g. Punjab, India";
+  crop.value = state.crop;
+  region.value = state.region;
+  for (const [text, input] of [
+    ["Crop", crop],
+    ["Region or country", region],
+  ]) {
+    const label = el("label", null, text);
+    label.append(input);
+    form.append(label);
+  }
+  form.append(
+    el("p", "photo-credit", "A state, province, or country is enough."),
+  );
+  const save = el("button", "send", "Save field details");
+  save.type = "submit";
+  form.append(save);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    state.crop = crop.value.trim();
+    state.region = region.value.trim();
+    updateContext();
+    $("dialog").close();
+  };
+  openDialog("Field details", form);
+};
+function photoCredit(p) {
+  const box = el("div", "photo-credit");
+  box.append(
+    link(p.credit, p.photoSource || p.source),
+    document.createTextNode(" · "),
+    link(p.license, p.licenseUrl),
+  );
+  if (p.original) box.append(" · ", link("Scientific collection", p.original));
+  return box;
+}
+function about() {
+  const body = el("div");
+  body.append(
+    el("h3", null, "Answer sources"),
+    el(
+      "p",
+      null,
+      "Live answers search CPN publications first, then selected extension, government and research institutions for evidence that fits the crop and region.",
+    ),
+  );
+  const links = el("p");
+  for (const [name, url] of [
+    ["CPN library", "https://cropprotectionnetwork.org/library"],
+    ["UC IPM", "https://ipm.ucanr.edu/"],
+    ["CABI PlantwisePlus", "https://www.cabi.org/plantwiseplus/resources/"],
+    ["IRRI", "https://www.irri.org/"],
+  ]) {
+    if (links.children.length) links.append(" · ");
+    links.append(link(name, url));
+  }
+  body.append(links);
+  body.append(
+    el("h3", null, "Using photos"),
+    el(
+      "p",
+      null,
+      state.live
+        ? "Sending a question shares the current conversation and the latest field photo with the live research service, which uses OpenAI. A reference match is a scouting clue."
+        : "In field guide mode, your photo stays in this browser. You can compare it with the credited photographs. Automated photo analysis runs on a configured live server.",
+    ),
+    el(
+      "p",
+      null,
+      "New chat clears field details, conversation and photos from this page.",
+    ),
+    el("h3", null, "Photo credits"),
+  );
+  for (const g of data.guides) {
+    const p = el("div", "photo-credit", g.title + " · ");
+    p.append(photoCredit(g));
+    body.append(p);
+  }
+  const field = el("p", "photo-credit", "Field landscape · ");
+  field.append(link("Tim McCabe, USDA NRCS · Public domain", data.fieldSource));
+  body.append(
+    field,
+    el(
+      "p",
+      "photo-credit",
+      "Photo files are resized and re-encoded. Cards show cropped previews. Comparison views show the full frame.",
+    ),
+  );
+  openDialog("Sources & photo use", body);
+}
+$("aboutMode").onclick = about;
+$("sources").onclick = about;
+document.documentElement.style.setProperty(
+  "--field-image",
+  'url("' + data.images.field + '")',
+);
+function launchGuide(g) {
+  if (state.pending) return;
+  submit(g.prompt, { guide: g });
+}
+for (const g of data.guides) {
+  const b = btn("", () => launchGuide(g), "guide-card");
+  b.setAttribute("aria-label", "Explore " + g.title + " on " + g.crop);
+  const ct = el("div", "card-copy"),
+    t = el("div", "card-title", g.title);
+  t.append(icon("arrow"));
+  ct.append(el("div", "eyebrow", g.crop + " / " + g.kind), t);
+  b.append(img(data.images[g.id], g.caption, "card-img"), ct);
+  $("guideCards").append(b);
+}
+const stop = new Set(
+  "a an and are as at be by can could do does for from how i in is it look me my of on or show the these this to what whats with would you your find identify tell about like plants plant crop crops have see cpn".split(
+    " ",
+  ),
+);
+function terms(s) {
+  return (
+    s
+      .toLowerCase()
+      .replace(/\bmaize\b/g, "corn")
+      .replace(/\bsoya\b/g, "soybean")
+      .replace(/\baphids\b/g, "aphid")
+      .replace(/\bsoybeans\b/g, "soybean")
+      .replace(/\btomatoes\b/g, "tomato")
+      .replace(/\btomatos\b/g, "tomato")
+      .replace(/\bgrey\b/g, "gray")
+      .match(/[\p{L}\p{N}]+/gu)
+      ?.filter((x) => !stop.has(x)) || []
+  );
+}
+const catalog = data.catalog.map((r) => ({
+  ...r,
+  words: terms(r.title + " " + r.kind),
+}));
+const freq = new Map();
+for (const r of catalog)
+  for (const w of new Set(r.words)) freq.set(w, (freq.get(w) || 0) + 1);
+function ranked(q, kind = "") {
+  const words = [...new Set(terms(q))];
+  let rows = catalog.filter((r) => !kind || r.kind === kind);
+  if (!words.length) return q.trim() ? [] : rows;
+  return rows
+    .map((r) => {
+      const overlaps = words.filter((w) => r.words.includes(w));
+      const rank = overlaps.reduce(
+        (s, w) => s + Math.log(1 + catalog.length / (1 + (freq.get(w) || 0))),
+        0,
+      );
+      return { r, rank };
+    })
+    .filter((x) => x.rank > 0)
+    .sort((a, b) => b.rank - a.rank)
+    .map((x) => x.r);
+}
+function resLink(r) {
+  const a = link("", r.url, "resource");
+  a.append(
+    el("small", null, [cleanKind(r.kind), r.date].filter(Boolean).join(" · ")),
+  );
+  const t = el("strong", null, r.title);
+  t.append(icon("external"));
+  a.append(t);
+  return a;
+}
+for (const k of [...new Set(catalog.map((r) => r.kind))].sort()) {
+  const option = el("option", null, cleanKind(k));
+  option.value = k;
+  $("filterKind").append(option);
+}
+$("directoryIntro").textContent =
+  "Search " +
+  data.catalogCount.toLocaleString() +
+  " entries from the CPN library, plus selected CPN tools and site pages.";
+function renderDirectory() {
+  const rows = ranked($("find").value, $("filterKind").value);
+  $("found").textContent = rows.length
+    ? Math.min(rows.length, state.shown).toLocaleString() +
+      " of " +
+      rows.length.toLocaleString() +
+      " matching resources shown"
+    : "No matching titles. Try another crop name or a shorter topic.";
+  $("list").replaceChildren(
+    ...rows.slice(0, state.shown).map((row) => {
+      const item = el("li");
+      item.append(resLink(row));
+      return item;
+    }),
+  );
+  $("more").hidden = rows.length <= state.shown;
+}
+$("find").oninput = $("filterKind").onchange = () => {
+  state.shown = 20;
+  renderDirectory();
+};
+$("more").onclick = () => {
+  const firstNew = state.shown;
+  state.shown += 30;
+  renderDirectory();
+  $("list").children[firstNew]?.querySelector("a")?.focus();
+};
+function browse(q) {
+  $("find").value = q;
+  $("filterKind").value = "";
+  state.shown = 20;
+  go("resources", true);
+  window.scrollTo(0, 0);
+}
+function updateMode() {
+  if (state.live) {
+    $("modeName").textContent = "Live research";
+    $("modeText").textContent =
+      "Questions and photos are sent to OpenAI for analysis.";
+  } else {
+    $("modeName").textContent = "Field guide mode";
+    $("modeText").textContent =
+      "Local photo comparison and CPN resource search.";
+  }
+}
+function status(s) {
+  $("composerStatus").textContent = s;
+}
+function setPending(b) {
+  state.pending = b;
+  for (const id of ["send", "newChat", "attach", "contextBtn"])
+    $(id).disabled = b;
+  $("question").readOnly = b;
+  document
+    .querySelectorAll(".guide-card,.choices button")
+    .forEach((n) => (n.disabled = b));
+}
+function showAttachment() {
+  const node = $("attachment");
+  node.replaceChildren();
+  const photo = state.file || state.lastPhoto;
+  node.hidden = !photo;
+  if (!photo) return;
+  const row = el("div", "attach-row");
+  row.append(
+    img(photo, "Current field photo"),
+    el(
+      "span",
+      null,
+      !state.file
+        ? "Using your previous field photo"
+        : state.live
+          ? "Photo included with this question"
+          : "Photo ready for local comparison",
+    ),
+    btn("Remove", () => {
+      state.file = null;
+      state.lastPhoto = null;
+      state.photoNote = "";
+      showAttachment();
+      $("attach").focus();
+      status("Field photo removed.");
+    }),
+  );
+  node.append(row);
+}
+$("attach").onclick = () => $("photoFile").click();
+$("photoFile").onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  if (
+    !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+    file.size > 12 * 1024 * 1024
+  ) {
+    status("Choose a JPEG, PNG or WebP photo under 12 MB.");
+    return;
+  }
+  setPending(true);
+  status("Preparing photo…");
+  const u = URL.createObjectURL(file);
+  try {
+    const photo = new Image();
+    photo.src = u;
+    await photo.decode();
+    const scale = Math.min(1, 1536 / Math.max(photo.width, photo.height)),
+      canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(photo.width * scale));
+    canvas.height = Math.max(1, Math.round(photo.height * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(photo, 0, 0, canvas.width, canvas.height);
+    state.photoNote = inspectExposure(canvas);
+    state.file = canvas.toDataURL("image/jpeg", 0.85);
+    showAttachment();
+    status("");
+    $("question").focus();
+  } catch {
+    status("This image could not be opened. Try a different photo.");
+  } finally {
+    URL.revokeObjectURL(u);
+    setPending(false);
+  }
+};
+function inspectExposure(photo) {
+  const sample = document.createElement("canvas");
+  sample.width = sample.height = 64;
+  const ctx = sample.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(photo, 0, 0, 64, 64);
+  const rgba = ctx.getImageData(0, 0, 64, 64).data;
+  let dark = 0,
+    bright = 0;
+  for (let i = 0; i < rgba.length; i += 4) {
+    const value =
+      0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2];
+    if (value < 30) dark++;
+    if (value > 240) bright++;
+  }
+  if (dark > 4096 * 0.7)
+    return "Most of this frame is very dark. A second photo in diffuse daylight may reveal more detail.";
+  if (bright > 4096 * 0.7)
+    return "Most of this frame is very bright. Try a view with less glare and fill the frame with the affected tissue.";
+  if (Math.min(photo.width, photo.height) < 200)
+    return "The image has limited detail at this size. Try a higher-resolution close-up.";
+  return "";
+}
+function matchGuide(q) {
+  const text = terms(q).join(" "),
+    crops = [
+      "corn",
+      "soybean",
+      "wheat",
+      "tomato",
+      "cotton",
+      "rice",
+      "potato",
+      "barley",
+      "oat",
+      "grape",
+      "apple",
+      "pepper",
+      "alfalfa",
+      "sorghum",
+      "cassava",
+      "citrus",
+      "banana",
+    ];
+  const mentioned = crops.filter((c) =>
+    (" " + text + " ").includes(" " + c + " "),
+  );
+  return data.guides.find((g) => {
+    const c = g.crop.toLowerCase();
+    if (
+      mentioned.some((v) => v !== c) ||
+      (!mentioned.length && state.crop && terms(state.crop).join(" ") !== c)
+    )
+      return false;
+    return g.terms.some((t) =>
+      (" " + text + " ").includes(" " + terms(t).join(" ") + " "),
+    );
+  });
+}
+function guidePhoto(g) {
+  return { ...g, topic: g.title, source: g.photoSource };
+}
+function guideResult(g) {
+  return {
+    paragraphs: [
+      {
+        heading:
+          g.kind === "Insect pest"
+            ? "Pest identification"
+            : "Symptoms and signs",
+        text: g.note,
+        refs: [1],
+      },
+    ],
+    sources: [{ title: g.publisher + " · " + g.title, url: g.source }],
+    photo: guidePhoto(g),
+    question: g.question,
+  };
+}
+function localAnswer(q, action, photo) {
+  const blank = { sources: [], paragraphs: [], question: "", photo: null };
+  let g = action.guide;
+  if (action.vote && state.lastGuide) {
+    g = state.lastGuide;
+    const txt =
+      action.vote === "yes"
+        ? g.yes
+        : action.vote === "no"
+          ? g.no
+          : "A wider plant view and a close-up of the affected tissue can make the comparison easier. Which feature is hardest to see?";
+    return {
+      ...blank,
+      paragraphs: [{ heading: "What to check next", text: txt, refs: [1] }],
+      sources: [{ title: g.publisher + " · " + g.title, url: g.source }],
+    };
+  }
+  if (
+    !action.vote &&
+    state.lastGuide &&
+    /^(yes|no|unsure|not sure)[.! ]*$/i.test(q.trim())
+  )
+    return localAnswer(
+      q,
+      {
+        vote: /^yes/i.test(q) ? "yes" : /^no[.! ]*$/i.test(q) ? "no" : "unsure",
+      },
+      photo,
+    );
+  if (
+    !g &&
+    !/(spray|treat|rate|fungicide|insecticide|manage|threshold|forecast|outbreak|map|current|control|dose|yield|prevent|where|resistan|economic|loss|when|weather|price|cost)/i.test(
+      q,
+    )
+  )
+    g = matchGuide(q);
+  if (g) {
+    state.lastGuide = g;
+    return guideResult(g);
+  }
+  state.lastGuide = null;
+  if (photo) {
+    return {
+      ...blank,
+      paragraphs: [
+        {
+          text: [
+            state.photoNote,
+            "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms. Automated identification is available in live research mode.",
+          ]
+            .filter(Boolean)
+            .join(" "),
+          refs: [],
+        },
+      ],
+      pickGuides: true,
+    };
+  }
+  if (
+    /\b(what is cpn|what is the crop protection network|what does cpn (do|stand for)|who (is|are) cpn)\b/i.test(
+      q,
+    )
+  )
+    return {
+      ...blank,
+      paragraphs: [
+        {
+          text: "CPN stands for Crop Protection Network. Its university and extension partners publish research-based information for field crops, primarily in the United States and Canada. You can search its disease and pest articles, publications, maps, and tools here.",
+          refs: [1],
+        },
+      ],
+      sources: [
+        {
+          title: "Crop Protection Network · About CPN",
+          url: "https://cropprotectionnetwork.org/",
+        },
+      ],
+    };
+  const rows = ranked(q + " " + state.crop).slice(0, 4);
+  return {
+    ...blank,
+    paragraphs: [
+      {
+        text: rows.length
+          ? "These CPN resources have related titles. Open a source for its guidance, or refine your search by crop and issue."
+          : "I couldn’t find a matching CPN title. You can search the full directory or check country-specific resources through CABI PlantwisePlus.",
+        refs: [],
+      },
+    ],
+    resources: rows,
+    browseQuery: q,
+    external: rows.length
+      ? null
+      : {
+          title: "CABI PlantwisePlus resources",
+          url: "https://www.cabi.org/plantwiseplus/resources/",
+        },
+  };
+}
+function message(who) {
+  const n = el("article", "message " + who);
+  const heading = el(
+    "h2",
+    "who",
+    who === "user" ? "Your question" : "Field Guide reply",
+  );
+  heading.tabIndex = -1;
+  n.append(heading);
+  return n;
+}
+function appendReply(node) {
+  $("messages").append(node);
+  $("readReply").hidden = false;
+}
+$("readReply").onclick = (event) => {
+  event.preventDefault();
+  const replies = $("messages").querySelectorAll(".message.assistant .who");
+  replies[replies.length - 1]?.focus();
+};
+function comparison(result, photo, node) {
+  const p = result.photo;
+  const div = el("div", "compare");
+  function figure(url, cap, source) {
+    const f = el("figure");
+    const photo = img(url, cap);
+    if (source)
+      photo.onerror = () => {
+        photo.replaceWith(
+          link("View the original reference photo", source, "secondary"),
+        );
+      };
+    f.append(photo, el("figcaption", null, cap));
+    div.append(f);
+  }
+  node.append(el("h3", null, "Photo comparison"));
+  if (photo) figure(photo, "Your field photo");
+  figure(data.images[p.id] || p.url, p.caption, p.source);
+  node.append(div, photoCredit(p));
+}
+function responseView(result, photo) {
+  const node = message("assistant");
+  const language = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(
+    result.language || "",
+  )
+    ? result.language
+    : "en";
+  function answerText(tag, text) {
+    const n = el(tag, null, text);
+    n.lang = language;
+    n.dir = "auto";
+    return n;
+  }
+  if (result.observation) {
+    node.append(
+      el("h3", null, "In your photo"),
+      answerText("p", result.observation),
+    );
+  }
+  for (const para of result.paragraphs || []) {
+    if (para.heading) node.append(answerText("h3", para.heading));
+    const p = answerText("p", para.text);
+    for (const ref of para.refs) {
+      const s = result.sources[ref - 1];
+      if (s) {
+        const a = link("[" + ref + "]", s.url, "cite");
+        a.setAttribute("aria-label", "Source " + ref + " " + s.title);
+        p.append(a);
+      }
+    }
+    node.append(p);
+  }
+  if (result.photo) comparison(result, photo, node);
+  if (result.question) node.append(answerText("p", result.question));
+  if (result.photo) {
+    const choices = el("div", "choices");
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", "Compare with the reference photo");
+    for (const [label, key] of [
+      ["Looks similar", "yes"],
+      ["Looks different", "no"],
+      ["I’m unsure", "unsure"],
+    ])
+      choices.append(
+        btn(label, () => {
+          if (state.pending) return;
+          choices.remove();
+          const p = result.photo;
+          const guide = data.guides.find((g) => g.id === p.id);
+          if (guide) state.lastGuide = guide;
+          submit(
+            label + " compared with the reference photo: " + p.caption + ".",
+            { vote: key },
+          );
+        }),
+      );
+    node.append(choices);
+  }
+  if (result.pickGuides) {
+    const choices = el("div", "choices");
+    for (const g of data.guides)
+      choices.append(btn(g.crop + " · " + g.title, () => launchGuide(g)));
+    node.append(choices);
+  }
+  if (result.sources?.length) {
+    const refs = el("div", "references");
+    const list = el("ol");
+    refs.append(el("h3", null, "Sources"), list);
+    for (const s of result.sources) {
+      const li = el("li");
+      li.append(link(s.title, s.url));
+      list.append(li);
+    }
+    node.append(refs);
+  }
+  if (result.resources?.length) node.append(...result.resources.map(resLink));
+  if (result.external)
+    node.append(link(result.external.title, result.external.url));
+  if (result.browseQuery)
+    node.append(
+      btn("Search directory", () => browse(result.browseQuery), "secondary"),
+    );
+  appendReply(node);
+  return node;
+}
+function remember(role, text) {
+  if (text?.trim()) state.history.push({ role, text: text.slice(0, 3200) });
+  if (state.history.length > 12)
+    state.history.splice(0, state.history.length - 12);
+}
+async function submit(text, action = {}) {
+  if (state.pending) return;
+  const fresh = state.file,
+    photo = fresh || state.lastPhoto,
+    q =
+      (text || "").trim() || (fresh ? "Help me examine this field photo." : "");
+  if (!q) {
+    status("Enter a question or add a photo.");
+    $("question").focus();
+    return;
+  }
+  if (q.length > 2000) {
+    status("Shorten your question to 2,000 characters.");
+    return;
+  }
+  const previous = state.history.slice();
+  state.hasChat = true;
+  go("assistant");
+  const user = message("user");
+  user.append(el("p", null, q));
+  if (fresh) user.append(img(fresh, "Your field photo", "upload-thumb"));
+  $("messages").append(user);
+  $("question").focus({ preventScroll: true });
+  $("question").value = "";
+  state.file = null;
+  state.lastPhoto = photo;
+  showAttachment();
+  setPending(true);
+  status(
+    state.live
+      ? "Checking crop protection sources…"
+      : "Finding field resources…",
+  );
+  try {
+    let result;
+    if (state.live) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 195000);
+      try {
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: q,
+            crop: state.crop,
+            region: state.region,
+            history: previous,
+            photo,
+          }),
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          let error;
+          try {
+            error = (await resp.json()).detail;
+          } catch {}
+          throw new Error(
+            typeof error === "string"
+              ? error
+              : "Live research is temporarily unavailable.",
+          );
+        }
+        result = await resp.json();
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      result = localAnswer(q, action, fresh);
+    }
+    const reply = responseView(result, photo);
+    remember("user", q);
+    remember(
+      "assistant",
+      [
+        result.observation,
+        ...(result.paragraphs || []).map((p) => p.text),
+        result.photo ? "Reference photo: " + result.photo.caption : "",
+        result.question,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+    status("");
+    if (
+      state.tab === "assistant" &&
+      !$("dialog").open &&
+      document.activeElement === $("question")
+    ) {
+      // Keep keyboard focus and the visible reading position together.
+      reply.querySelector(".who").focus();
+    }
+  } catch (err) {
+    const n = message("assistant");
+    n.append(
+      el(
+        "p",
+        null,
+        err.name === "AbortError"
+          ? "The research service took too long. You can retry your question."
+          : err.message,
+      ),
+    );
+    const retry = btn(
+      "Retry question",
+      () => {
+        if (state.pending) return;
+        n.remove();
+        user.remove();
+        if (fresh) {
+          state.file = fresh;
+          showAttachment();
+        }
+        submit(q, action);
+      },
+      "secondary",
+    );
+    n.append(retry);
+    appendReply(n);
+    status("");
+    if (
+      state.tab === "assistant" &&
+      !$("dialog").open &&
+      document.activeElement === $("question")
+    )
+      n.querySelector(".who").focus();
+  } finally {
+    setPending(false);
+  }
+}
+$("askForm").onsubmit = (e) => {
+  e.preventDefault();
+  submit($("question").value);
+};
+$("question").onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("askForm").requestSubmit();
+  }
+};
+$("newChat").onclick = () => {
+  if (state.pending) return;
+  Object.assign(state, {
+    history: [],
+    file: null,
+    lastPhoto: null,
+    lastGuide: null,
+    hasChat: false,
+    crop: "",
+    region: "",
+  });
+  $("messages").replaceChildren();
+  $("readReply").hidden = true;
+  $("question").value = "";
+  status("");
+  showAttachment();
+  updateContext();
+  go("assistant");
+  window.scrollTo(0, 0);
+  $("question").focus({ preventScroll: true });
+};
+go("assistant");
+updateMode();
+if (location.protocol === "http:" || location.protocol === "https:") {
+  fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(3500) })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((cfg) => {
+      $("stagingLabel").hidden = cfg?.staging !== true;
+      if (cfg && cfg.live === true) {
+        state.live = true;
+        updateMode();
+        showAttachment();
+      }
+    })
+    .catch(() => {});
+}
+if (
+  window.parent !== window &&
+  new URLSearchParams(location.search).get("embed") === "1"
+) {
+  document.body.classList.add("embed");
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("dialog").open)
+      window.parent.postMessage("cpn-field-guide:close", "*");
+  });
+}
