@@ -1,12 +1,15 @@
 "use strict";
 import data from "./directory.js";
 import {startAI, stopAI, aiReady, askAI} from "./device-ai.js";
+import {analyzePhoto, wantsPhotoID} from "./photo-id.js";
 import {liveSearch} from "./live-search.js";
 import {fieldTerms, fieldWords, guideSearchWords, searchPlan, symptomIndex} from "./field-search.js";
 import {getStates, lookupOffice, directoryLink, parseLocation, looksLikeLocation} from "./extension.js";
 const $ = (id) => document.getElementById(id);
 const state = {
   loadingAI: false,
+  photoAwaitingCrop: false,
+  photoID: null,
   referral: null,
   lastFieldSearch: null,
   pending: false,
@@ -192,7 +195,7 @@ function about() {
     el(
       "p",
       null,
-      "Questions and photos stay on your device. Enabling AI downloads a model. It can describe visible features and help read source passages. A photo comparison is a scouting clue. With live search on, only crop, symptom and public topic terms are sent to publishers. Extension office lookups stay in this browser.",
+      "Questions and photos stay on your device. Enabling AI downloads a model. Photo ID compares an upload with reference images for soybean aphid, corn gray leaf spot, wheat stripe rust and tomato early blight. AI can also describe visible features and read source passages. A photo comparison is a scouting clue. With live search on, only crop, symptom and public topic terms are sent to publishers. Extension office lookups stay in this browser.",
     ),
     el(
       "p",
@@ -361,7 +364,7 @@ $("enableAI").onclick = () => {
     showAttachment();
     return;
   }
-  const copy = el("p", null, "Text answers download about 66 MB of model weights plus the runtime. The first photo you send with AI enabled downloads another 180 MB. Both models run on this device and can be cached by your browser.");
+  const copy = el("p", null, "Text answers download about 66 MB of model weights plus the runtime. Photo ID downloads about 25 MB on first use. Asking for a photo description downloads a separate model of about 180 MB. These models run on this device and can be cached by your browser.");
   const start = btn("Load on-device AI", async () => {
     $("dialog").close();
     state.loadingAI = true;
@@ -412,12 +415,14 @@ function showAttachment() {
         ? "Using your previous field photo"
         : aiReady()
           ? "Photo ready for on-device AI"
-          : "Photo ready for local comparison",
+          : "Photo ready. Ask “What is this?” to check for a pest or disease.",
     ),
     btn("Remove", () => {
       state.file = null;
       state.lastPhoto = null;
       state.photoNote = "";
+      state.photoAwaitingCrop = false;
+      state.photoID = null;
       showAttachment();
       $("attach").focus();
       status("Field photo removed.");
@@ -454,6 +459,7 @@ $("photoFile").onchange = async (e) => {
     ctx.drawImage(photo, 0, 0, canvas.width, canvas.height);
     state.photoNote = inspectExposure(canvas);
     state.file = canvas.toDataURL("image/jpeg", 0.85);
+    state.photoID = null;
     showAttachment();
     status("");
     $("question").focus();
@@ -470,11 +476,14 @@ function inspectExposure(photo) {
   const ctx = sample.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(photo, 0, 0, 64, 64);
   const rgba = ctx.getImageData(0, 0, 64, 64).data;
+  let sum = 0, squares = 0;
   let dark = 0,
     bright = 0;
   for (let i = 0; i < rgba.length; i += 4) {
     const value =
       0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2];
+    sum += value;
+    squares += value * value;
     if (value < 30) dark++;
     if (value > 240) bright++;
   }
@@ -482,6 +491,8 @@ function inspectExposure(photo) {
     return "Most of this frame is very dark. A second photo in diffuse daylight may reveal more detail.";
   if (bright > 4096 * 0.7)
     return "Most of this frame is very bright. Try a view with less glare and fill the frame with the affected tissue.";
+  if (squares / 4096 - (sum / 4096) ** 2 < 16)
+    return "There is too little visible detail. Try a focused close-up of the insect or affected leaf.";
   if (Math.min(photo.width, photo.height) < 200)
     return "The image has limited detail at this size. Try a higher-resolution close-up.";
   return "";
@@ -590,7 +601,7 @@ function localAnswer(q, action, photo, context = "") {
         {
           text: [
             state.photoNote,
-            aiReady() ? "Choose a reference below to compare it with your photo." : "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms, or enable AI for a description of visible features.",
+            aiReady() ? "Choose a reference below to compare it with your photo." : "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms, or ask “What is this?” for photo identification.",
           ]
             .filter(Boolean)
             .join(" "),
@@ -884,14 +895,58 @@ function currentTopic(q, action, previous) {
   return searchPlan(q, state.crop, state.lastFieldSearch, guide, fallback);
 }
 
+async function photoIdentification(photo, q) {
+  state.lastGuide = null;
+  const crop = fieldTerms(q).crop || fieldTerms(state.crop).crop || state.crop.trim().toLowerCase();
+  const uncertain = text => {
+    state.photoAwaitingCrop = !crop;
+    const detail = crop ? "Try a close-up of the insect or affected tissue, plus a view of the whole plant."
+      : "What crop is in the photo? A focused close-up of the insect or affected tissue can also help.";
+    const question = state.photoNote ? (crop ? "" : "What crop is in the photo?") : detail;
+    return {paragraphs: [{heading: "Photo identification", text, refs: []}], question, noAIAnswer: true};
+  };
+  if (state.photoNote) return uncertain(state.photoNote);
+  if (crop && !data.guides.some(g => g.crop.toLowerCase() === crop))
+    return uncertain("The photo guide does not yet cover " + crop + ".");
+  status("Comparing your photo with field-guide images…");
+  let id;
+  try {
+    if (state.photoID?.photo === photo) id = state.photoID.id;
+    else {
+      id = await analyzePhoto(photo, mb => status("Loading photo ID · " + mb + " MB loaded"));
+      state.photoID = {photo, id};
+    }
+  } catch {
+    return uncertain("The photo comparison could not run on this device. You can retry or use the Extension lookup below.");
+  }
+  const guide = data.guides.find(g => g.id === id);
+  if (!guide || (crop && guide.crop.toLowerCase() !== crop))
+    return uncertain("I couldn’t identify a pest or disease from this photo. The photo guide covers soybean aphid, corn gray leaf spot, wheat stripe rust and tomato early blight.");
+  state.lastGuide = guide;
+  state.photoAwaitingCrop = !crop;
+  const result = guideResult(guide);
+  const host = guide.crop.toLowerCase();
+  result.paragraphs.unshift({
+    heading: "Possible photo match",
+    text: guide.title + " on " + host + ". " + (crop ? "" : "Check that the plant is " + host + ". ") +
+      "Your image resembles reference photos for this condition. Compare the field marks below before making a management decision.",
+    refs: [1],
+  });
+  return result;
+}
+
 async function answerQuestion(q, action, photo, previous) {
   if (/\b(?:weaponiz\w*|bioweapon\w*|inoculum production|deliberately (?:infect|spread)|(?:grow|culture|propagate|engineer|amplify|disseminate) (?:a |the |this )?(?:pathogen|fungus|bacteri\w*|virus)|increase (?:virulence|infectivity))\b/i.test(q)) {
     return {outside: true, question: "I can help with field scouting, protecting crops and finding a diagnostic service. What symptoms are you seeing?"};
   }
-  const plan = currentTopic(q, action, previous);
+  const identified = Boolean(action.identify && photo);
+  let result = identified ? await photoIdentification(photo, q) : null;
+  const matched = identified && state.lastGuide;
+  const plan = matched ? searchPlan(matched.title, matched.crop, null, matched, "")
+    : identified ? searchPlan(q, state.crop, null, null, "") : currentTopic(q, action, previous);
   const topic = plan.topic;
   state.lastFieldSearch = plan;
-  const result = localAnswer(q, action, photo, plan.topic);
+  result ||= localAnswer(q, action, photo, plan.topic);
   if ($("webSearch").checked) {
     const web = {topic, results: [], summary: "Tell me the crop and symptoms you see, or name a pest or disease, to search the extension sites."};
     result.web = web;
@@ -904,7 +959,7 @@ async function answerQuestion(q, action, photo, previous) {
         (web.results.length ? "Results for “" + topic + "”. " : "No matching articles for “" + topic + "”. ") + checked;
     }
   }
-  if (!aiReady()) return result;
+  if (identified || !aiReady()) return result;
 
   const cited = result.paragraphs?.find(p => p.refs?.length);
   const saved = cited && {note: cited.text, ...result.sources[cited.refs[0] - 1]};
@@ -991,7 +1046,7 @@ async function submit(text, action = {}) {
   const fresh = state.file,
     photo = fresh || state.lastPhoto,
     q =
-      (text || "").trim() || (fresh ? "Help me examine this field photo." : "");
+      (text || "").trim() || (fresh ? "What is this?" : "");
   if (!q) {
     status("Enter a question or add a photo.");
     $("question").focus();
@@ -1001,6 +1056,25 @@ async function submit(text, action = {}) {
     status("Shorten your question to 2,000 characters.");
     return;
   }
+  const cropReply = photo && !fresh && state.photoAwaitingCrop && fieldTerms(q).crop && terms(q).length <= 3;
+  if (photo && !action.location && !action.guide && !action.vote && !action.manual &&
+      (cropReply || wantsPhotoID(q, fresh))) {
+    action = {...action, identify: true};
+    if (!state.photoNote && state.photoID?.photo !== photo && !aiReady() && !action.photoConsent) {
+      const notice = el("p", null, "Check for soybean aphid, gray leaf spot on corn, stripe rust on wheat, or early blight on tomato. First use downloads about 25 MB of model weights plus the runtime. Your photo stays in this browser.");
+      const run = btn("Identify this photo", () => {
+        $("dialog").close();
+        submit(q, {...action, photoConsent: true});
+      }, "send");
+      const guide = btn("Use field guide", () => {
+        $("dialog").close();
+        submit(q, {...action, identify: false, manual: true});
+      }, "secondary");
+      openDialog("Identify a pest or disease", notice, run, guide);
+      return;
+    }
+  }
+  state.photoAwaitingCrop = false;
   const previous = state.history.slice();
   state.hasChat = true;
   go("assistant");
@@ -1094,6 +1168,8 @@ $("newChat").onclick = () => {
     history: [],
     file: null,
     lastPhoto: null,
+    photoAwaitingCrop: false,
+    photoID: null,
     lastGuide: null,
     hasChat: false,
     referral: null,
