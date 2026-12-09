@@ -931,3 +931,10 @@ body.embed .mast {
 body.embed .hero h1 {
   font-size: 2.15rem;
 }
+
+.web-options { border: 0; margin: .35rem 0 .6rem; padding: 0; }
+.web-options label { display: inline-flex; align-items: center; gap: .45rem; font-weight: 600; }
+.web-options input { width: 1.05rem; height: 1.05rem; accent-color: var(--cpn-green); }
+.web-options .help { display: block; padding-left: 1.5rem; }
+.composer-actions, .composer-actions .tools { flex-wrap: wrap; }
+#enableAI[aria-pressed="true"] { background: var(--cpn-green); color: white; }

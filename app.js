@@ -1,8 +1,10 @@
 "use strict";
-const data = JSON.parse(document.getElementById("dataset").textContent);
+import data from "./directory.js";
+import {startAI, stopAI, aiReady, askAI} from "./device-ai.js";
+import {liveSearch} from "./live-search.js";
 const $ = (id) => document.getElementById(id);
 const state = {
-  live: false,
+  loadingAI: false,
   pending: false,
   history: [],
   crop: "",
@@ -167,7 +169,7 @@ function about() {
     el(
       "p",
       null,
-      "Live answers search CPN publications first, then selected extension, government and research institutions for evidence that fits the crop and region.",
+      "The field guide includes saved CPN resources. Search live sources queries Wisconsin IPM, Purdue Pest & Crop and Ontario Field Crop News for the selected topic. Dates and links are shown with results.",
     ),
   );
   const links = el("p");
@@ -186,9 +188,7 @@ function about() {
     el(
       "p",
       null,
-      state.live
-        ? "Sending a question shares the current conversation and the latest field photo with the live research service, which uses OpenAI. A reference match is a scouting clue."
-        : "In field guide mode, your photo stays in this browser. You can compare it with the credited photographs. Automated photo analysis runs on a configured live server.",
+      "Questions and photos stay on your device. Enabling AI downloads a model. It can describe visible features and help read source passages. A photo comparison is a scouting clue. With live search on, only the public crop topic is sent to publishers.",
     ),
     el(
       "p",
@@ -203,7 +203,7 @@ function about() {
     body.append(p);
   }
   const field = el("p", "photo-credit", "Field landscape · ");
-  field.append(link("Tim McCabe, USDA NRCS · Public domain", data.fieldSource));
+  field.append(link("Tim McCabe, USDA NRCS · Public domain", "https://commons.wikimedia.org/wiki/File:NRCSIA99359_-_Iowa_(3411)(NRCS_Photo_Gallery).jpg"));
   body.append(
     field,
     el(
@@ -332,16 +332,40 @@ function browse(q) {
   window.scrollTo(0, 0);
 }
 function updateMode() {
-  if (state.live) {
-    $("modeName").textContent = "Live research";
-    $("modeText").textContent =
-      "Questions and photos are sent to OpenAI for analysis.";
-  } else {
-    $("modeName").textContent = "Field guide mode";
-    $("modeText").textContent =
-      "Local photo comparison and CPN resource search.";
-  }
+  const ready = aiReady();
+  $("enableAI").textContent = state.loadingAI ? "Cancel download" : ready ? "Turn off AI" : "Enable AI";
+  $("enableAI").setAttribute("aria-pressed", String(ready));
+  $("modeName").textContent = ready ? "On-device AI" : "Field guide mode";
+  $("modeText").textContent = ready ? "AI runs in your browser. Check its answers against the linked sources." : "Use the saved guide now, or enable AI for questions and photos.";
 }
+$("enableAI").onclick = () => {
+  if (aiReady() || state.loadingAI) {
+    stopAI();
+    updateMode();
+    showAttachment();
+    return;
+  }
+  const copy = el("p", null, "Text answers download about 66 MB of model weights plus the runtime. The first photo you send with AI enabled downloads another 180 MB. Both models run on this device and can be cached by your browser.");
+  const start = btn("Load on-device AI", async () => {
+    $("dialog").close();
+    state.loadingAI = true;
+    setPending(true);
+    updateMode();
+    status("Loading the AI model…");
+    try {
+      await startAI(mb => status("Loading AI model · " + mb + " MB loaded"));
+      status("AI is ready. Ask a question or add a field photo.");
+    } catch {
+      status("The AI model did not load. You can retry or use the field guide and live search.");
+    } finally {
+      state.loadingAI = false;
+      setPending(false);
+      updateMode();
+      showAttachment();
+    }
+  }, "send");
+  openDialog("Enable on-device AI", copy, start);
+};
 function status(s) {
   $("composerStatus").textContent = s;
 }
@@ -350,6 +374,8 @@ function setPending(b) {
   for (const id of ["send", "newChat", "attach", "contextBtn"])
     $(id).disabled = b;
   $("question").readOnly = b;
+  $("enableAI").disabled = b && !state.loadingAI;
+  $("webSearch").disabled = b;
   document
     .querySelectorAll(".guide-card,.choices button")
     .forEach((n) => (n.disabled = b));
@@ -368,8 +394,8 @@ function showAttachment() {
       null,
       !state.file
         ? "Using your previous field photo"
-        : state.live
-          ? "Photo included with this question"
+        : aiReady()
+          ? "Photo ready for on-device AI"
           : "Photo ready for local comparison",
     ),
     btn("Remove", () => {
@@ -548,7 +574,7 @@ function localAnswer(q, action, photo) {
         {
           text: [
             state.photoNote,
-            "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms. Automated identification is available in live research mode.",
+            "Your photo is ready for a visual comparison. Choose a reference that fits the crop and symptoms. Enable on-device AI for a description of visible features.",
           ]
             .filter(Boolean)
             .join(" "),
@@ -715,6 +741,17 @@ function responseView(result, photo) {
     }
     node.append(refs);
   }
+  if (result.web) {
+    node.append(el("h3", null, "Live web search"), el("p", null, result.web.summary));
+    for (const hit of result.web.results) {
+      node.append(resLink({title: hit.title, url: hit.url, kind: hit.publisher, date: hit.date}));
+    }
+    if (result.web.topic) {
+      const url = new URL("https://www.google.com/search");
+      url.searchParams.set("q", result.web.topic + " crop extension");
+      node.append(link("Search the wider web for this topic", url.href, "secondary"));
+    }
+  }
   if (result.resources?.length) node.append(...result.resources.map(resLink));
   if (result.external)
     node.append(link(result.external.title, result.external.url));
@@ -730,6 +767,83 @@ function remember(role, text) {
   if (state.history.length > 12)
     state.history.splice(0, state.history.length - 12);
 }
+function currentTopic(q, action, previous) {
+  const guide = action.guide || matchGuide(q) || (action.vote && state.lastGuide);
+  if (guide) return guide.title;
+  const followup = /^(it|this|that|what about|how about|does it|is it|yes|no|why|tell me more)\b/i.test(q);
+  const prior = followup ? previous.filter(turn => turn.role === "user").at(-1)?.text || "" : "";
+  const row = ranked([q, state.crop, prior].join(" "))[0];
+  if (!row) return "";
+  // Only transmit words that actually appear in a public directory title.
+  const words = terms(row.title);
+  const queryWords = new Set(terms([q, state.crop, prior].join(" ")));
+  return [...new Set(words.filter(word => queryWords.has(word)))].slice(0, 5).join(" ");
+}
+
+async function answerQuestion(q, action, photo, previous) {
+  if (/\b(?:weaponiz\w*|bioweapon\w*|inoculum production|deliberately (?:infect|spread)|(?:grow|culture|propagate|engineer|amplify|disseminate) (?:a |the |this )?(?:pathogen|fungus|bacteri\w*|virus)|increase (?:virulence|infectivity))\b/i.test(q)) {
+    return {question: "I can help with field scouting, protecting crops and finding a diagnostic service. What symptoms are you seeing?"};
+  }
+  const topic = currentTopic(q, action, previous);
+  const result = localAnswer(q, action, photo);
+  if ($("webSearch").checked) {
+    const web = {topic, results: [], summary: "Add a crop, pest or disease name so I can search the extension sites."};
+    result.web = web;
+    if (topic) {
+      status("Searching extension sites for “" + topic + "”…");
+      const search = await liveSearch(topic);
+      web.results = search.results;
+      const checked = search.available + " of " + search.total + " sites responded.";
+      web.summary = search.available === 0 ? "The live sources could not be reached. " + checked :
+        (web.results.length ? "Results for “" + topic + "”. " : "No matching articles for “" + topic + "”. ") + checked;
+    }
+  }
+  if (!aiReady()) return result;
+
+  const cited = result.paragraphs?.find(p => p.refs?.length);
+  const saved = cited && {note: cited.text, ...result.sources[cited.refs[0] - 1]};
+  const online = (result.web?.results || []).filter(r => r.note);
+  const current = /\b(latest|recent|today|current|outbreak|this (?:year|week|month))\b/i.test(q);
+  const sources = current ? online : [saved, ...online].filter(Boolean);
+  if (!sources.length && !photo) {
+    result.notice = "There is no source passage for an AI answer. Try a more specific crop topic" +
+      ($("webSearch").checked ? " or open a resource below." : " or turn on live search.");
+    return result;
+  }
+  status("Running AI on this device…");
+  try {
+    const followup = /^(yes|no|what about|how about|does it|is it|why)\b/i.test(q);
+    const lastQuestion = followup ? previous.filter(t => t.role === "user").at(-1)?.text || "" : "";
+    const question = [lastQuestion.slice(0,160), q].filter(Boolean).join(" ").slice(-1500);
+    const model = await askAI(question, sources.map(s => s.note), photo,
+      mb => status("Loading the photo model · " + mb + " MB loaded"));
+    const chosen = sources[model.index];
+    if (model.observation) {
+      result.observation = model.observation;
+      result.notice = "AI photo description. Check visible details against the original photo.";
+    }
+    const text = model.answer.trim();
+    if (chosen && text) {
+      result.sources ||= [];
+      let ref = result.sources.findIndex(s => s.url === chosen.url);
+      if (ref < 0) {
+        const title = [chosen.title, chosen.publisher, chosen.date].filter(Boolean).join(" · ");
+        ref = result.sources.push({title, url: chosen.url}) - 1;
+      }
+      const para = {heading: "AI-selected source passage", text, refs: [ref + 1]};
+      result.paragraphs = [para, ...(result.paragraphs || []).filter(p => p !== cited || !p.text.includes(text))];
+    } else if (sources.length) {
+      result.notice = [result.notice, "The AI could not identify an answer in the available passages."].filter(Boolean).join(" ");
+    }
+  } catch {
+    result.notice = "On-device AI could not finish. Showing the available guide and search results.";
+  } finally {
+    updateMode();
+    showAttachment();
+  }
+  return result;
+}
+
 async function submit(text, action = {}) {
   if (state.pending) return;
   const fresh = state.file,
@@ -758,49 +872,9 @@ async function submit(text, action = {}) {
   state.lastPhoto = photo;
   showAttachment();
   setPending(true);
-  status(
-    state.live
-      ? "Checking crop protection sources…"
-      : "Finding field resources…",
-  );
+  status("Finding field resources…");
   try {
-    let result;
-    if (state.live) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 195000);
-      try {
-        const resp = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            message: q,
-            crop: state.crop,
-            region: state.region,
-            history: previous,
-            photo,
-          }),
-          signal: controller.signal,
-        });
-        if (!resp.ok) {
-          let error;
-          try {
-            error = (await resp.json()).detail;
-          } catch {}
-          const detail = typeof error === "string"
-            ? error
-            : "Live research is temporarily unavailable.";
-          if (resp.status !== 429 && resp.status < 500) throw new Error(detail);
-          result = localAnswer(q, action, photo);
-          result.notice = detail + " This reply uses the saved CPN field guide.";
-        } else {
-          result = await resp.json();
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-    } else {
-      result = localAnswer(q, action, fresh);
-    }
+    const result = await answerQuestion(q, action, photo, previous);
     const reply = responseView(result, photo);
     remember("user", q);
     remember(
@@ -894,19 +968,6 @@ $("newChat").onclick = () => {
 };
 go("assistant");
 updateMode();
-if (location.protocol === "http:" || location.protocol === "https:") {
-  fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(3500) })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((cfg) => {
-      $("stagingLabel").hidden = cfg?.staging !== true;
-      if (cfg && cfg.live === true) {
-        state.live = true;
-        updateMode();
-        showAttachment();
-      }
-    })
-    .catch(() => {});
-}
 if (
   window.parent !== window &&
   new URLSearchParams(location.search).get("embed") === "1"

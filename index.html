@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#00572f">
 <title>Field Guide | Crop Protection Network</title>
-<style>/*STYLE*/</style>
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
 <a class="skip" href="#workspace">Skip to main content</a>
 <header>
   <div class="mast">
-    <a id="brand" href="#assistant" aria-label="Crop Protection Network Field Guide home"><img src="/*LOGO*/" alt="Crop Protection Network" width="256" height="93"><span>Field Guide</span></a>
+    <a id="brand" href="#assistant" aria-label="Crop Protection Network Field Guide home"><img src="./brand/cpn-primary-logo.png" alt="Crop Protection Network" width="256" height="93"><span>Field Guide</span></a>
     <nav aria-label="Field Guide navigation"><button id="navChat" aria-current="page">Assistant</button><button id="navLibrary">Resources</button></nav>
     <button id="newChat" class="plain" aria-label="New chat"><i data-icon="plus"></i><span>New chat</span></button>
   </div>
@@ -28,14 +28,15 @@
     <div class="label-row"><label id="questionLabel" for="question">Your crop question</label><a id="readReply" hidden href="#messages">Read latest reply</a></div>
     <textarea id="question" rows="2" maxlength="2000" aria-describedby="questionHint modeName modeText" placeholder="Describe what you see or ask about a CPN resource."></textarea>
     <p class="help" id="questionHint">Enter to send. Shift + Enter for a new line.</p>
+    <fieldset class="web-options"><legend class="sr">Search options</legend><label><input type="checkbox" id="webSearch"> Search live sources</label><span id="searchHint" class="help">Search Wisconsin, Purdue and Ontario extension sites by topic. Photos stay on this device.</span></fieldset>
     <div id="attachment" hidden></div>
-    <div class="composer-actions"><div class="tools"><button id="attach" type="button" class="tool" aria-describedby="uploadHint"><i data-icon="camera"></i><span>Add photo</span></button><button id="contextBtn" type="button" class="tool" aria-haspopup="dialog"><i data-icon="pin"></i><span id="contextLabel">Crop &amp; location</span></button></div><button id="send" type="submit" class="send" aria-label="Send question"><span>Send</span><i data-icon="arrow"></i></button></div>
+    <div class="composer-actions"><div class="tools"><button id="enableAI" type="button" class="tool" aria-pressed="false">Enable AI</button><button id="attach" type="button" class="tool" aria-describedby="uploadHint"><i data-icon="camera"></i><span>Add photo</span></button><button id="contextBtn" type="button" class="tool" aria-haspopup="dialog"><i data-icon="pin"></i><span id="contextLabel">Crop &amp; location</span></button></div><button id="send" type="submit" class="send" aria-label="Send question"><span>Send</span><i data-icon="arrow"></i></button></div>
     <span class="sr" id="uploadHint">Choose a JPEG, PNG or WebP image up to 12 MB.</span>
     <input id="photoFile" type="file" accept="image/jpeg,image/png,image/webp" hidden>
   </form>
   <div id="composerStatus" role="status" aria-atomic="true"></div>
 </section>
-<div id="modeLine" class="mode"><div><strong id="stagingLabel" hidden>Staging site</strong><b id="modeName">Field guide mode</b><span id="modeText">Search CPN resources and compare reference photos.</span></div><button id="aboutMode" aria-label="About sources and photo use" aria-haspopup="dialog"><i data-icon="info"></i></button></div>
+<div id="modeLine" class="mode"><div><strong id="stagingLabel">Test site</strong><b id="modeName">Field guide mode</b><span id="modeText">Search CPN resources and compare reference photos.</span></div><button id="aboutMode" aria-label="About sources and photo use" aria-haspopup="dialog"><i data-icon="info"></i></button></div>
 <section id="guides" aria-labelledby="guideHeading"><h2 id="guideHeading">Compare field symptoms</h2><div class="cards" id="guideCards"></div></section>
 <section id="library" hidden aria-labelledby="libraryTitle">
   <h1 id="libraryTitle" tabindex="-1">Resource directory</h1><p class="intro" id="directoryIntro"></p>
@@ -45,5 +46,5 @@
 </main>
 <footer><span>Crop Protection Network <b>/</b> Field Guide</span><button id="sources" aria-haspopup="dialog">Sources &amp; photo credits <i data-icon="info"></i></button></footer>
 <dialog id="dialog" aria-labelledby="dialogTitle"><div class="dialog-body"><div class="dialog-h"><h2 id="dialogTitle" tabindex="-1"></h2><button id="closeDialog" aria-label="Close dialog" class="icon-btn"><i data-icon="close"></i></button></div><div id="dialogContent"></div></div></dialog>
-<script type="application/json" id="dataset">/*DATA*/</script><script>/*SCRIPT*/</script>
+<script type="module" src="./app.js"></script>
 </body></html>
