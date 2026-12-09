@@ -3,8 +3,9 @@ const crops = new Set(("corn soybean wheat tomato potato cotton rice barley oat 
   "sunflower peanut pea bean lentil chickpea onion garlic pepper grape apple pear peach cherry plum " +
   "orange citrus lemon banana cassava yam carrot beet sugarbeet radish lettuce cabbage kale broccoli " +
   "cucumber squash pumpkin zucchini melon watermelon strawberry blueberry raspberry avocado tobacco " +
-  "millet flax hemp clover spinach eggplant pecan walnut sweetpotato turfgrass").split(" "));
+  "millet flax hemp clover spinach eggplant pecan walnut sweetpotato turfgrass azalea boxwood pine coconut palm tuliptree viburnum mango olive sugarcane rose oak hibiscus orchid").split(" "));
 const aliases = {
+  insects:"insect", bugs:"bug", beetles:"beetle", aphids:"aphid", mites:"mite", larvae:"larva", nymphs:"nymph", eggs:"egg", caterpillars:"caterpillar", wings:"wing", tunnels:"tunnel",
   maize:"corn", soy:"soybean", soya:"soybean", soybeans:"soybean", tomatoes:"tomato", potatoes:"potato",
   strawberries:"strawberry", blueberries:"blueberry", raspberries:"raspberry", cherries:"cherry",
   grey:"gray", foliage:"leaf", leaves:"leaf", leaflets:"leaf", spots:"spot", specks:"spot", spotting:"spot",
@@ -33,7 +34,9 @@ export function fieldWords(text) {
 export function fieldTerms(text) {
   const words = fieldWords(text);
   // Orange is also a symptom color. Count it as a crop with an explicit crop cue.
-  const crop = words.find(w => crops.has(w) && (w !== "orange" || /orange (trees?|grove|crop)|on (?:my )?oranges?\b/i.test(text))) || "";
+  const hostPhrase=String(text || "").match(/\b(?:on|in)\s+(?:(?:my|our|the|a|an)\s+)?([a-z-]+)(?:\s+(?:plants?|trees?|leaves))?\b/i);
+  const explicitHost=hostPhrase && fieldWords(hostPhrase[1]).find(w=>crops.has(w));
+  const crop = explicitHost || words.find(w => crops.has(w) && (w !== "orange" || /orange (trees?|grove|crop)|on (?:my )?oranges?\b|^oranges?$/i.test(text))) || "";
   return {crop, signs: words.filter(w => symptoms.has(w) && w !== crop), parts: words.filter(w => parts.has(w))};
 }
 export function searchPlan(text, selectedCrop, previous, guide, fallback) {

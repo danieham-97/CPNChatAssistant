@@ -1,13 +1,15 @@
 "use strict";
 import data from "./directory.js";
 import {startAI, stopAI, aiReady, askAI} from "./device-ai.js";
-import {analyzePhoto, wantsPhotoID} from "./photo-id.js";
+import {emptyCase, updateCase, loadAtlas, candidateEntries, assessment, isFieldReply, adviceRequest} from "./field-case.js";
+import {analyzePhoto, wantsPhotoID, photoCandidates, diagnosticFamily} from "./photo-id.js";
 import {liveSearch} from "./live-search.js";
 import {fieldTerms, fieldWords, guideSearchWords, searchPlan, symptomIndex} from "./field-search.js";
 import {getStates, lookupOffice, directoryLink, parseLocation, looksLikeLocation} from "./extension.js";
 const $ = (id) => document.getElementById(id);
 const state = {
   loadingAI: false,
+  caseFile: emptyCase(),
   photoAwaitingCrop: false,
   photoID: null,
   referral: null,
@@ -152,7 +154,12 @@ $("contextBtn").onclick = () => {
   form.append(save);
   form.onsubmit = (e) => {
     e.preventDefault();
-    state.crop = crop.value.trim();
+    const newCrop=crop.value.trim();
+    if (newCrop!==state.crop && newCrop) {
+      state.caseFile=updateCase(emptyCase(),"",fieldTerms(newCrop).crop || newCrop.toLowerCase());
+      state.lastGuide=null;
+    }
+    state.crop=newCrop;
     state.region = region.value.trim();
     updateContext();
     $("dialog").close();
@@ -189,13 +196,55 @@ function about() {
     if (links.children.length) links.append(" · ");
     links.append(link(name, url));
   }
-  body.append(links);
+  body.append(
+    links,
+    btn(
+      "Browse photo ID coverage",
+      async () => {
+        try {
+          const entries = await loadAtlas();
+          const label = el("label", null, "Find a crop, disease or pest"),
+            input = el("input");
+          input.type = "search";
+          label.append(input);
+          const count = el("p"),
+            list = el("ul");
+          count.setAttribute("role", "status");
+          const render = () => {
+            const query = fieldWords(input.value);
+            const matches = entries.filter((e) =>
+              query.every((w) =>
+                fieldWords(
+                  [e.crop, e.title, e.organism || "", e.kind].join(" "),
+                ).includes(w),
+              ),
+            );
+            count.textContent =
+              matches.length + " matching crop and condition entries";
+            list.replaceChildren(
+              ...matches.map((e) => {
+                const li = el("li");
+                li.append(link(e.title + " · " + e.crop, e.source));
+                return li;
+              }),
+            );
+          };
+          input.oninput = render;
+          render();
+          openDialog("Photo ID coverage", label, count, list);
+        } catch {
+          status("The photo guide could not load. Please try again.");
+        }
+      },
+      "secondary",
+    ),
+  );
   body.append(
     el("h3", null, "Using photos"),
     el(
       "p",
       null,
-      "Questions and photos stay on your device. Enabling AI downloads a model. Photo ID compares an upload with reference images for soybean aphid, corn gray leaf spot, wheat stripe rust and tomato early blight. AI can also describe visible features and read source passages. A photo comparison is a scouting clue. With live search on, only crop, symptom and public topic terms are sent to publishers. Extension office lookups stay in this browser.",
+      "Questions and photos stay on your device. Enabling AI downloads a model. Photo ID compares an upload with labeled crop disease and pest images from CPN, Extension partners and PlantVillage. The field assessment combines your observations with scouting guidance and remembers the case until you start a new chat. AI can also describe visible features and read source passages. A photo comparison is a scouting clue. With live search on, only crop, symptom and public topic terms are sent to publishers. Extension office lookups stay in this browser.",
     ),
     el(
       "p",
@@ -757,6 +806,22 @@ function responseView(result, photo) {
       choices.append(btn(g.crop + " · " + g.title, () => launchGuide(g)));
     node.append(choices);
   }
+  if (result.offerPhotoDescription && aiReady()) {
+    node.append(btn("Describe and interpret visible features", () =>
+      submit("Describe and interpret the visible features in my field photo.", {interpretPhoto:true}), "secondary"));
+    node.append(el("small", "photo-credit", "First use downloads about 180 MB. The photo stays on this device."));
+  }
+  if (result.fieldAssessment && result.referenceLinks?.length) {
+    const prompts=el("div","choices");
+    prompts.append(btn("Compare lookalikes",()=>submit("What else could look like this?")),
+      btn("Management options",()=>submit("What management options fit this case?")));
+    node.append(prompts);
+  }
+  if (result.referenceLinks?.length) {
+    const refs=el("div","choices");
+    for (const r of result.referenceLinks) refs.append(link(r.title,r.url,"secondary"));
+    node.append(refs);
+  }
   if (result.sources?.length) {
     const refs = el("div", "references");
     const list = el("ol");
@@ -895,116 +960,420 @@ function currentTopic(q, action, previous) {
   return searchPlan(q, state.crop, state.lastFieldSearch, guide, fallback);
 }
 
-async function photoIdentification(photo, q) {
+async function photoIdentification(photo, q, entries) {
   state.lastGuide = null;
-  const crop = fieldTerms(q).crop || fieldTerms(state.crop).crop || state.crop.trim().toLowerCase();
-  const uncertain = text => {
-    state.photoAwaitingCrop = !crop;
-    const detail = crop ? "Try a close-up of the insect or affected tissue, plus a view of the whole plant."
-      : "What crop is in the photo? A focused close-up of the insect or affected tissue can also help.";
-    const question = state.photoNote ? (crop ? "" : "What crop is in the photo?") : detail;
-    return {paragraphs: [{heading: "Photo identification", text, refs: []}], question, noAIAnswer: true};
+  const field = state.caseFile;
+  state.photoAwaitingCrop = !field.crop;
+  const uncertain = (text) => {
+    field.candidates = [];
+    const out = assessment(field, []);
+    out.paragraphs.unshift({ heading: "Photo identification", text, refs: [] });
+    return out;
   };
   if (state.photoNote) return uncertain(state.photoNote);
-  if (crop && !data.guides.some(g => g.crop.toLowerCase() === crop))
-    return uncertain("The photo guide does not yet cover " + crop + ".");
+  if (!entries.length)
+    return uncertain(
+      "The photo reference guide could not load. Please try again.",
+    );
   status("Comparing your photo with field-guide images…");
-  let id;
+  let scores;
   try {
-    if (state.photoID?.photo === photo) id = state.photoID.id;
+    if (state.photoID?.photo === photo) scores = state.photoID.scores;
     else {
-      id = await analyzePhoto(photo, mb => status("Loading photo ID · " + mb + " MB loaded"));
-      state.photoID = {photo, id};
+      scores = await analyzePhoto(photo, (mb) =>
+        status("Loading photo ID · " + mb + " MB loaded"),
+      );
+      state.photoID = { photo, scores };
     }
   } catch {
-    return uncertain("The photo comparison could not run on this device. You can retry or use the Extension lookup below.");
+    return uncertain(
+      "The photo comparison could not run on this device. You can retry or use the Extension lookup below.",
+    );
   }
-  const guide = data.guides.find(g => g.id === id);
-  if (!guide || (crop && guide.crop.toLowerCase() !== crop))
-    return uncertain("I couldn’t identify a pest or disease from this photo. The photo guide covers soybean aphid, corn gray leaf spot, wheat stripe rust and tomato early blight.");
-  state.lastGuide = guide;
-  state.photoAwaitingCrop = !crop;
-  const result = guideResult(guide);
-  const host = guide.crop.toLowerCase();
-  result.paragraphs.unshift({
-    heading: "Possible photo match",
-    text: guide.title + " on " + host + ". " + (crop ? "" : "Check that the plant is " + host + ". ") +
-      "Your image resembles reference photos for this condition. Compare the field marks below before making a management decision.",
-    refs: [1],
+  const {
+    entries: matches,
+    family,
+    examples,
+  } = photoCandidates(scores, entries, field.crop);
+  if (!matches.length && family && examples?.length) {
+    const result = assessment(field, []);
+    result.paragraphs.unshift({
+      heading: "Pattern to investigate",
+      text:
+        "The closest references cluster under “" +
+        family +
+        ".” The image does not distinguish a particular pest or disease. Compare the examples and add the features you actually see.",
+      refs: [],
+    });
+    result.referenceLinks = examples.map((e) => ({
+      title: "Compare reference · " + e.title,
+      url: e.source,
+    }));
+    field.candidates = [];
+    return result;
+  }
+  if (!matches.length) {
+    const covered = !field.crop || entries.some((e) => e.crop === field.crop);
+    if (
+      !covered &&
+      /\b(?:bug|insect|beetle|caterpillar|aphid|mite|larva|moth)\b/i.test(q)
+    ) {
+      const across = photoCandidates(scores, entries, "").entries;
+      if (
+        across.length === 1 &&
+        across[0].kind === "Pest" &&
+        scores[0]?.[1] >= 0.9
+      ) {
+        const e = across[0],
+          out = uncertain(
+            "The insect resembles the reference for " +
+              e.title +
+              " on " +
+              e.crop +
+              ". Its identity and its role on " +
+              field.crop +
+              " still need confirmation.",
+          );
+        out.sources.push({
+          title: e.publisher + " · " + e.title,
+          url: e.source,
+        });
+        out.paragraphs[0].refs = [out.sources.length];
+        out.referenceLinks = [
+          { title: "Compare the insect photograph", url: e.example },
+        ];
+        return out;
+      }
+    }
+    const textMatches = candidateEntries(entries, field, q)
+      .filter((x) => x.signs.length >= 2)
+      .slice(0, 3);
+    if (textMatches.length) {
+      const possibilities = textMatches.map((x) => x.entry);
+      const result = assessment(field, possibilities);
+      result.paragraphs.unshift({
+        heading: "Photo inconclusive",
+        text: "These possibilities come from the symptoms you reported. The image alone did not establish a match.",
+        refs: [],
+      });
+      field.candidates = possibilities.map((e) => e.id);
+      result.noAIAnswer = true;
+      return result;
+    }
+    return uncertain(
+      covered
+        ? "I couldn’t identify a pest or disease from this photo. A close-up of fresh symptoms or of the insect itself may help."
+        : "The photo guide has no labeled entries for " +
+            field.crop +
+            " yet. I can still help investigate the symptoms and find local guidance.",
+    );
+  }
+  field.candidates = matches.map((e) => e.id);
+  const result = assessment(field, matches, {
+    mode: "photo",
+    management: adviceRequest(q),
   });
+  if (family)
+    result.paragraphs.unshift({
+      heading: "What the photo narrows down",
+      text:
+        family +
+        ". Several references share this appearance. Check the distinguishing features below before assigning a species or disease name.",
+      refs: [],
+    });
+  result.matchTopic = matches.length === 1 ? matches[0] : null;
+  result.referenceLinks = matches.map((e) => ({
+    title: "Reference photos · " + e.title,
+    url: e.example || e.source,
+  }));
+  const classic =
+    matches.length === 1 && data.guides.find((g) => g.id === matches[0].id);
+  if (classic) {
+    state.lastGuide = classic;
+    result.photo = guidePhoto(classic);
+    result.question = classic.question;
+  }
+  return result;
+}
+
+function textAssessment(q, entries, previousCase) {
+  const field = state.caseFile;
+  const namedOrSymptoms = candidateEntries(entries, field, q);
+  const named = namedOrSymptoms.filter((x) => x.named);
+  const previous = field.candidates
+    .map((id) => entries.find((e) => e.id === id))
+    .filter(Boolean);
+  const compare =
+    /what else|look.?alike|other possibilit|distinguish|differentiat|compare with/i.test(
+      q,
+    );
+  const follow =
+    previous.length &&
+    (/^(?:what (?:else|next|should|can)|tell me more|give me more|how (?:can|should|do)|more|why|is it)/i.test(
+      q,
+    ) ||
+      adviceRequest(q));
+  const evidence = isFieldReply(q);
+  const changed =
+    evidence &&
+    ["signs", "parts", "pattern", "extent", "stage", "timing", "excluded"].some(
+      (k) => String(field[k]) !== String(previousCase[k]),
+    );
+  const cropSwitch = !!field.crop && previousCase.crop !== field.crop;
+  if (
+    !named.length &&
+    !follow &&
+    !(compare && previous.length) &&
+    !(adviceRequest(q) && (field.crop || field.signs.length)) &&
+    !changed &&
+    !(cropSwitch && previousCase.signs.length) &&
+    !/\b(?:diagnos\w*|unexplained|identify.*(?:plant|pest|disease)|what.s wrong with my)\b/i.test(
+      q,
+    )
+  )
+    return null;
+  let matches;
+  if (named.length) matches = named.slice(0, 3).map((x) => x.entry);
+  else if (previous.length && compare) {
+    const primary = previous[0],
+      family = diagnosticFamily(primary);
+    const words = new Set(fieldWords(primary.title + " " + primary.mark));
+    const peers = entries.filter(
+      (e) =>
+        e.id !== primary.id &&
+        e.crop === primary.crop &&
+        family &&
+        diagnosticFamily(e) === family,
+    );
+    const overlap = (e) =>
+      fieldWords(e.title + " " + e.mark).filter((w) => words.has(w)).length;
+    peers.sort((a, b) => overlap(b) - overlap(a));
+    matches = [primary, ...peers.slice(0, 2)];
+  } else if (follow && !changed) matches = previous;
+  else {
+    const best = namedOrSymptoms[0]?.score ?? 0;
+    matches = namedOrSymptoms
+      .filter((x) => x.score >= Math.max(3, best - 2))
+      .slice(0, 3)
+      .map((x) => x.entry);
+    if (!matches.length && previous.length && !cropSwitch) matches = previous;
+  }
+  field.candidates = matches.map((e) => e.id);
+  const result = assessment(field, matches, {
+    mode: named.length ? "named" : "text",
+    management: adviceRequest(q),
+  });
+  result.matchTopic = matches.length === 1 ? matches[0] : null;
+  result.referenceLinks = matches.map((e) => ({
+    title: "Reference photos · " + e.title,
+    url: e.example || e.source,
+  }));
   return result;
 }
 
 async function answerQuestion(q, action, photo, previous) {
-  if (/\b(?:weaponiz\w*|bioweapon\w*|inoculum production|deliberately (?:infect|spread)|(?:grow|culture|propagate|engineer|amplify|disseminate) (?:a |the |this )?(?:pathogen|fungus|bacteri\w*|virus)|increase (?:virulence|infectivity))\b/i.test(q)) {
-    return {outside: true, question: "I can help with field scouting, protecting crops and finding a diagnostic service. What symptoms are you seeing?"};
+  if (
+    /\b(?:weaponiz\w*|bioweapon\w*|inoculum production|deliberately (?:infect|spread)|(?:grow|culture|propagate|engineer|amplify|disseminate) (?:a |the |this )?(?:pathogen|fungus|bacteri\w*|virus)|increase (?:virulence|infectivity))\b/i.test(
+      q,
+    )
+  ) {
+    return {
+      outside: true,
+      question:
+        "I can help with field scouting, protecting crops and finding a diagnostic service. What symptoms are you seeing?",
+    };
   }
+  const previousCase = state.caseFile;
+  const selected =
+    fieldTerms(state.crop).crop || state.crop.trim().toLowerCase();
+  state.caseFile = updateCase(previousCase, q, selected);
   const identified = Boolean(action.identify && photo);
-  let result = identified ? await photoIdentification(photo, q) : null;
-  const matched = identified && state.lastGuide;
-  const plan = matched ? searchPlan(matched.title, matched.crop, null, matched, "")
-    : identified ? searchPlan(q, state.crop, null, null, "") : currentTopic(q, action, previous);
+  const research =
+    /\b(latest|current|recent|forecast|outbreak|reports?|news|articles?|publications?|maps?|weather|search|resource directory)\b/i.test(
+      q,
+    );
+  let entries = [];
+  try {
+    entries = await loadAtlas();
+  } catch {
+    /* The saved scouting guides remain available. */
+  }
+  const rejected = q
+    .toLowerCase()
+    .match(
+      /(?:ruled out|doesn.t look like|isn.t|is not|not the same as)\s+(.+)/,
+    )?.[1];
+  if (rejected) {
+    const ruled = entries.filter(
+      (e) =>
+        (!state.caseFile.crop || e.crop === state.caseFile.crop) &&
+        rejected.includes(e.title.toLowerCase()),
+    );
+    state.caseFile.excludedIds = [
+      ...new Set([...state.caseFile.excludedIds, ...ruled.map((e) => e.id)]),
+    ];
+    state.caseFile.candidates = state.caseFile.candidates.filter(
+      (id) => !state.caseFile.excludedIds.includes(id),
+    );
+  }
+  let result = identified ? await photoIdentification(photo, q, entries) : null;
+  if (
+    !result &&
+    !research &&
+    !action.guide &&
+    !action.vote &&
+    !/^(?:yes|no|unsure|not sure)[.! ]*$/i.test(q.trim()) &&
+    !(photo && /\bdescribe\b/i.test(q)) &&
+    !/\b(?:what is cpn|what is the crop protection network)\b/i.test(q)
+  ) {
+    const classic = matchGuide(q);
+    // Preserve the illustrated guide and optional source reader on a direct request for a classic entry.
+    if (
+      classic &&
+      !state.caseFile.excludedIds.includes(classic.id) &&
+      !adviceRequest(q) &&
+      !/what else|look.?alike|distinguish|differentiat/i.test(q)
+    )
+      state.caseFile.candidates = [classic.id];
+    else if (entries.length) result = textAssessment(q, entries, previousCase);
+    if (rejected && !result) result = assessment(state.caseFile, []);
+    if (result?.fieldAssessment) state.lastGuide = null;
+  }
+  if (action.vote === "no") state.caseFile.candidates = [];
+  if (action.guide) state.caseFile.candidates = [action.guide.id];
+  const topicGuide = result?.matchTopic;
+  const plan = topicGuide
+    ? searchPlan(topicGuide.title, topicGuide.crop, null, topicGuide, "")
+    : identified || result?.fieldAssessment
+      ? searchPlan(q, state.caseFile.crop, state.lastFieldSearch, null, "")
+      : currentTopic(q, action, previous);
   const topic = plan.topic;
   state.lastFieldSearch = plan;
   result ||= localAnswer(q, action, photo, plan.topic);
   if ($("webSearch").checked) {
-    const web = {topic, results: [], summary: "Tell me the crop and symptoms you see, or name a pest or disease, to search the extension sites."};
+    const web = {
+      topic,
+      results: [],
+      summary:
+        "Tell me the crop and symptoms you see, or name a pest or disease, to search the extension sites.",
+    };
     result.web = web;
     if (topic) {
       status("Searching extension sites for “" + topic + "”…");
       const search = await liveSearch(plan);
       web.results = search.results;
-      const checked = search.available + " of " + search.total + " sites responded.";
-      web.summary = search.available === 0 ? "The live sources could not be reached. " + checked :
-        (web.results.length ? "Results for “" + topic + "”. " : "No matching articles for “" + topic + "”. ") + checked;
+      const checked =
+        search.available + " of " + search.total + " sites responded.";
+      web.summary =
+        search.available === 0
+          ? "The live sources could not be reached. " + checked
+          : (web.results.length
+              ? "Results for “" + topic + "”. "
+              : "No matching articles for “" + topic + "”. ") + checked;
     }
   }
-  if (identified || !aiReady()) return result;
+  if (identified || result.fieldAssessment || !aiReady()) return result;
 
-  const cited = result.paragraphs?.find(p => p.refs?.length);
-  const saved = cited && {note: cited.text, ...result.sources[cited.refs[0] - 1]};
-  const online = (result.web?.results || []).filter(r => r.note);
-  const current = /\b(latest|recent|today|current|outbreak|this (?:year|week|month))\b/i.test(q);
-  const wantsReports = current || /\b(search|news|reports?|articles?|research|studies|published|web)\b/i.test(q);
+  const cited = result.paragraphs?.find((p) => p.refs?.length);
+  const saved = cited && {
+    note: cited.text,
+    ...result.sources[cited.refs[0] - 1],
+  };
+  const online = (result.web?.results || []).filter((r) => r.note);
+  const current =
+    /\b(latest|recent|today|current|outbreak|this (?:year|week|month))\b/i.test(
+      q,
+    );
+  const wantsReports =
+    current ||
+    /\b(search|news|reports?|articles?|research|studies|published|web)\b/i.test(
+      q,
+    );
   const sources = wantsReports || !saved ? online : [saved];
   if (current && online.length) {
-    result.notice = "These reports describe conditions in the locations and on the dates their publishers give.";
+    result.notice =
+      "These reports describe conditions in the locations and on the dates their publishers give.";
   }
   if (!sources.length && !photo) {
     result.noAIAnswer = true;
-    result.notice = "There is no source passage for an AI answer. Try a more specific crop topic" +
-      ($("webSearch").checked ? " or open a resource below." : " or turn on live search.");
+    result.notice =
+      "There is no source passage for an AI answer. Try a more specific crop topic" +
+      ($("webSearch").checked
+        ? " or open a resource below."
+        : " or turn on live search.");
     return result;
   }
   status("Running AI on this device…");
   try {
-    const followup = /^(yes|no|what about|how about|does it|is it|why)\b/i.test(q);
-    const lastQuestion = followup ? previous.filter(t => t.role === "user").at(-1)?.text || "" : "";
-    const question = [lastQuestion.slice(0,160), q].filter(Boolean).join(" ").slice(-1500);
-    const model = await askAI(question, sources.map(s => s.note), photo,
-      mb => status("Loading the photo model · " + mb + " MB loaded"));
+    const followup = /^(yes|no|what about|how about|does it|is it|why)\b/i.test(
+      q,
+    );
+    const lastQuestion = followup
+      ? previous.filter((t) => t.role === "user").at(-1)?.text || ""
+      : "";
+    const question = [lastQuestion.slice(0, 160), q]
+      .filter(Boolean)
+      .join(" ")
+      .slice(-1500);
+    const model = await askAI(
+      question,
+      sources.map((s) => s.note),
+      photo,
+      (mb) => status("Loading the photo model · " + mb + " MB loaded"),
+    );
     const chosen = sources[model.index];
     if (model.observation) {
       result.observation = model.observation;
-      result.notice = "AI photo description. Check visible details against the original photo.";
+      result.notice =
+        "AI photo description. Check visible details against the original photo.";
+    }
+    if (action.interpretPhoto && model.observation) {
+      const features=fieldTerms(model.observation);
+      const evidence={...state.caseFile, signs:[...new Set([...state.caseFile.signs,...features.signs])], parts:[...new Set([...state.caseFile.parts,...features.parts])]};
+      const options=candidateEntries(entries,evidence,"").filter(x=>x.signs.some(w=>features.signs.includes(w))).slice(0,2);
+      result.paragraphs=[]; result.sources=[]; result.pickGuides=false; result.photo=null;
+      if (options.length) {
+        result.referenceLinks=options.map(({entry})=>({title:"Compare "+entry.title+" on "+entry.crop,url:entry.source}));
+        result.paragraphs.push({heading:"If those features are present",text:"These references share some of the described features. Check the actual plant before using them to narrow the cause.",refs:[]});
+      }
+      result.question=evidence.crop ? "Which of the described features can you confirm on the plant, and which look different?" : "What plant is pictured, and which of the described features can you confirm?";
+      result.noAIAnswer=true;
+      return result;
     }
     const text = model.answer.trim();
     if (chosen && text) {
       result.sources ||= [];
-      let ref = result.sources.findIndex(s => s.url === chosen.url);
+      let ref = result.sources.findIndex((s) => s.url === chosen.url);
       if (ref < 0) {
-        const title = [chosen.title, chosen.publisher, chosen.date].filter(Boolean).join(" · ");
-        ref = result.sources.push({title, url: chosen.url}) - 1;
+        const title = [chosen.title, chosen.publisher, chosen.date]
+          .filter(Boolean)
+          .join(" · ");
+        ref = result.sources.push({ title, url: chosen.url }) - 1;
       }
-      const para = {heading: "AI-selected source passage", text, refs: [ref + 1]};
-      result.paragraphs = [para, ...(result.paragraphs || []).filter(p => p !== cited || !p.text.includes(text))];
+      const para = {
+        heading: "AI-selected source passage",
+        text,
+        refs: [ref + 1],
+      };
+      result.paragraphs = [
+        para,
+        ...(result.paragraphs || []).filter(
+          (p) => p !== cited || !p.text.includes(text),
+        ),
+      ];
     } else if (sources.length) {
       result.noAIAnswer = true;
-      result.notice = [result.notice, "The AI could not identify an answer in the available passages."].filter(Boolean).join(" ");
+      result.notice = [
+        result.notice,
+        "The AI could not identify an answer in the available passages.",
+      ]
+        .filter(Boolean)
+        .join(" ");
     }
   } catch {
     result.noAIAnswer = true;
-    result.notice = "On-device AI could not finish. Showing the available guide and search results.";
+    result.notice =
+      "On-device AI could not finish. Showing the available guide and search results.";
   } finally {
     updateMode();
     showAttachment();
@@ -1019,7 +1388,7 @@ async function replyToTurn(q, action, photo, previous, fresh) {
     const names = await getStates();
     const parsed = parseLocation(q, state.referral, names);
     const field = fieldTerms(q);
-    if ((!field.crop && !field.signs.length) || /\b(?:county|parish|borough)\b/i.test(q) ||
+    if ((!field.crop && !field.signs.length && !isFieldReply(q) && !/\b(no|none|unsure|no idea|tell me more|management|treatment)\b/i.test(q)) || /\b(?:county|parish|borough)\b/i.test(q) ||
         (parsed.code && parsed.place !== q && q.includes(","))) location = parsed;
   }
   if (asksForOffice && !location) {
@@ -1035,6 +1404,7 @@ async function replyToTurn(q, action, photo, previous, fresh) {
   }
   state.referral = null;
   const result = await answerQuestion(q, action, photo, previous);
+  if (action.identify && result.noAIAnswer && !state.photoNote) result.offerPhotoDescription=true;
   if (needsExtension(q, action, result)) {
     result.extension = await referralData(null, true);
     result.extension.recommended = true;
@@ -1061,7 +1431,7 @@ async function submit(text, action = {}) {
       (cropReply || wantsPhotoID(q, fresh))) {
     action = {...action, identify: true};
     if (!state.photoNote && state.photoID?.photo !== photo && !aiReady() && !action.photoConsent) {
-      const notice = el("p", null, "Check for soybean aphid, gray leaf spot on corn, stripe rust on wheat, or early blight on tomato. First use downloads about 25 MB of model weights plus the runtime. Your photo stays in this browser.");
+      const notice = el("p", null, "Compare your photo with the field guide’s crop disease and pest references. Include the crop name if you know it. First use downloads about 25 MB of model weights plus the runtime. Your photo stays in this browser.");
       const run = btn("Identify this photo", () => {
         $("dialog").close();
         submit(q, {...action, photoConsent: true});
@@ -1167,6 +1537,7 @@ $("newChat").onclick = () => {
   Object.assign(state, {
     history: [],
     file: null,
+    caseFile: emptyCase(),
     lastPhoto: null,
     photoAwaitingCrop: false,
     photoID: null,
